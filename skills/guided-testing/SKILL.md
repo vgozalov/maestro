@@ -8,8 +8,8 @@ description: >
   and collect every answer into one results file the agent reads to update the spec or plan.
   Also when the user asks for sandbox tests, manual API checks, "a script I can run myself",
   "does the sandbox really do this", "check how the service behaves before we build", to test
-  a service's embedded component or hosted widget (an onboarding form, a payment element) in a
-  local page, or to read such a results file. Not for anything an agent or CI can run unattended; that belongs
+  a service's embedded component (an onboarding form, a payment element) in a local page, or to
+  read such a results file. Not for anything an agent or CI can run unattended; that belongs
   in ordinary automated tests.
 ---
 
@@ -55,9 +55,11 @@ belongs in ordinary automated tests. If you can write the check as one, do.
 3. **Tests.** One test per assumption the spec rests on, from `templates/test.sh`. Each names
    its assumption, its place in the spec, its fallback, and the documentation page with the
    date. `references/writing-tests.md` has the contracts, the helpers and a walk-through.
-   When the assumption is about a service's embedded component or hosted widget, use a page
-   step: a local page holds the component, says what to do in it and asks what the person saw
-   (`templates/page.html`, "Page steps" in `writing-tests.md`).
+   When the assumption is about a service's embedded component, one that stays in the page, use
+   a page step: a local page holds the component, says what to do in it and asks what the
+   person saw (`templates/page.html`, "Page steps" in `writing-tests.md`). Page steps need
+   `python3` on the person's computer. A flow that sends the whole page to the service (a
+   hosted checkout, a sign-in redirect) ends a page step: test it with a terminal step.
 4. **Check the current documentation.** Fetch it. Check every request against it: method, path,
    every body field, required headers, API version. Cite the page and date in `TEST_DOCS`.
    Practice replies copy the documentation's example responses. If you cannot fetch the

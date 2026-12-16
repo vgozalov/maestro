@@ -190,7 +190,7 @@ test_card_form_page_practice_holds() {
   gtt_http GET "$GTT_URL" > /dev/null
   assert_contains "$(cat http.body)" "Example Pay's embedded card form" "the example's component page"
   assert_contains "$(cat http.body)" '"session": "xpcs_practice0001"' "the practice session value"
-  assert_eq 200 "$(gtt_page_post answers '{"answers":{"3.2":"yes","3.3":"a declined message inside the form","3.4":"no"}}')" "answers"
+  assert_eq 200 "$(gtt_page_post answers '{"answers":{"3.2":"yes","3.3":"a declined message inside the form","3.4":"no","3.5":"no","3.6":"no"}}')" "answers"
   gtt_page_wait || fail "engine: $(cat page-run.out)"
   out=$(cat page-run.out)
   assert_contains "$out" "PRACTICE PAGE: a stand-in takes the place of the component" "practice"
@@ -200,15 +200,43 @@ test_card_form_page_practice_holds() {
   no_curl
 }
 
-test_card_form_popup_triggers_the_fallback() {
+test_card_form_separate_window_triggers_the_fallback() {
   local out
   setup_proj
   gtt_page_start GT_NOW=$T -- --practice 3 || fail "no page address"
-  gtt_page_post answers '{"answers":{"3.2":"yes","3.3":"a declined message inside the form","3.4":"popup or new tab"}}' > /dev/null
+  gtt_page_post answers '{"answers":{"3.2":"yes","3.3":"a declined message inside the form","3.4":"yes","3.5":"no","3.6":"no"}}' > /dev/null
   gtt_page_wait || fail "engine"
   out=$(cat page-run.out)
   assert_contains "$out" "Verdict: does not hold" "verdict"
   assert_contains "$out" "Fallback TRIGGERED: Send the buyer to the hosted payment page" "fallback"
+}
+
+test_card_form_box_over_the_page_is_not_a_separate_window() {
+  local out
+  setup_proj
+  gtt_page_start GT_NOW=$T -- --practice 3 || fail "no page address"
+  gtt_page_post answers '{"answers":{"3.2":"yes","3.3":"a declined message inside the form","3.4":"no","3.5":"yes","3.6":"no"}}' > /dev/null
+  gtt_page_wait || fail "engine"
+  out=$(cat page-run.out)
+  assert_contains "$out" "Verdict: holds" "a box over the page does not break the assumption: $out"
+  assert_contains "$out" "a box over the page: yes" "but the verdict says it opened"
+}
+
+test_card_form_that_left_the_page_records_where_and_does_not_hold() {
+  local out
+  setup_proj
+  gtt_page_start GT_NOW=$T GT_PAGE_GRACE=1 -- --practice 3 || fail "no page address"
+  tok=$(gtt_page_token)
+  gtt_page_post event '{"kind":"draft","answers":{"3.2":"yes"}}' "$tok" > /dev/null
+  gtt_page_post event '{"kind":"left","to":"https://checkout.payments.example/verify"}' "$tok" > /dev/null
+  gtt_page_post event '{"kind":"closed"}' "$tok" > /dev/null
+  gtt_page_wait || fail "engine"
+  out=$(cat page-run.out)
+  assert_eq "observed|yes, the page went to https://checkout.payments.example/verify" "$(col 3.6 5)|$(col 3.6 6)" "the left: row says where"
+  assert_eq "inconclusive|the page went to another address before the answers were sent|answer on the page: yes" \
+    "$(col 3.2 5)|$(col 3.2 6)|$(col 3.2 7)" "the rest are inconclusive"
+  assert_contains "$out" "Verdict: does not hold" "verdict: $out"
+  assert_contains "$out" "Fallback TRIGGERED" "fallback"
 }
 
 test_redo_names_webhook_dependent() {
@@ -279,8 +307,9 @@ example_run() {
   # 15:21:30: test 3; the person pastes the publishable key, uses the card form and sends the page.
   printf 'xp_pub_test_example0001\n' > page.in
   GTT_CRED=$cred gtt_page_start GT_NOW=$((T + 2490)) -- 3 || return 1
-  gtt_page_post event '{"kind":"loaded"}' > /dev/null
-  gtt_page_post answers '{"answers":{"3.2":"yes","3.3":"a declined message inside the form","3.4":"no"}}' > /dev/null
+  tok=$(gtt_page_token)
+  gtt_page_post event '{"kind":"loaded"}' "$tok" > /dev/null
+  gtt_page_post answers '{"answers":{"3.2":"yes","3.3":"a declined message inside the form","3.4":"no","3.5":"no","3.6":"no"}}' "$tok" > /dev/null
   gtt_page_wait > /dev/null || return 1
   GT_NOW=$((T + 2520)) gtt_engine_cred "$cred" note "The receiver log has no payment.settled for wev_ex_1 at 15:21 UTC; a test request to the receiver by hand was answered." > /dev/null || return 1
   GT_NOW=$((T + 2580)) gtt_engine_cred "$cred" send > /dev/null || return 1

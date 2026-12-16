@@ -73,16 +73,18 @@ gt_transport() {
   return "$rc"
 }
 
-# Filter: the exact credential and page session become REDACTED; the identity when neither is loaded.
+# Filter: the exact credential and page session (also as a JSON string holds it) become REDACTED;
+# the identity when neither is loaded.
 gt_redact_credential() {
   { set +x; } 2>/dev/null
-  local line c=${GT_CREDENTIAL:-} s=${GT_PAGE_SESSION:-}
+  local line c=${GT_CREDENTIAL:-} s=${GT_PAGE_SESSION:-} j
   if [ -z "$c$s" ]; then cat; return; fi
+  j=${s//\\/\\\\} && j=${j//\"/\\\"}
   while IFS= read -r line; do gt_redact_line; printf '%s\n' "$line"; done
   [ -z "$line" ] || { gt_redact_line; printf '%s' "$line"; }
 }
 
 gt_redact_line() {
   [ -z "$c" ] || line=${line//"$c"/REDACTED}
-  [ -z "$s" ] || line=${line//"$s"/REDACTED}
+  [ -z "$s" ] || { line=${line//"$j"/REDACTED} && line=${line//"$s"/REDACTED}; }
 }

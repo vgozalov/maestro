@@ -120,6 +120,7 @@ secret credential pasted here by mistake, is refused. Then the terminal shows:
   ✓ A page has opened in your browser. Do what it says there, one step at a time, then press Send answers.
   If no page opened, copy this address into Safari, Chrome or Firefox: http://127.0.0.1:52341/9f3c.../
   The page stops at Dec 16 10:58 CST. Ctrl-C here stops it, and nothing from this step is saved.
+  The address opens the page once. If it says it is already open in another tab or browser and you did not open it there, press Ctrl-C: someone else may have opened it first.
 ```
 
 The page shows one thing at a time in a box: first "Do this" (what to do in the form or widget
@@ -131,15 +132,23 @@ answers" the page says "Saved"; go back to the terminal, where the test carries 
 - If the form or widget does not load, the page says so and what to do: check that the computer
   is online, turn off any ad or content blocker for the page, reload it. If it still does not
   load, answer with what you see and send: those answers are saved as inconclusive, not as a no.
-- If you close the page by mistake, open the address again within 30 seconds and carry on.
-  Otherwise, and when the page's time runs out, the test saves what you had answered as
-  inconclusive. The agent may ask you for `gt redo N ROW`.
+- If you close the page by mistake, open the address again in the same browser within 30
+  seconds and carry on. Otherwise, and when the page's time runs out, the test saves what you
+  had answered as inconclusive. The agent may ask you for `gt redo N ROW`.
+- If the page itself goes to another address while you use the form, the step ends there: press
+  Back within 30 seconds to carry on, or the test saves that the page left, and where to.
+- If the page says it is already open in another tab or browser, use the tab where it first
+  opened. If you did not open it anywhere else, press Ctrl-C in the terminal.
+- If an older tab says the page was opened again in another tab, use the newest tab.
 - If the page says an answer looks like a key or a secret, type it again without it.
 - In practice the page says PRACTICE at the top and shows a stand-in instead of the service's
-  form. It contacts nothing outside your computer.
+  form. It loads nothing from outside your computer.
 
 The page runs only on your computer (the address starts with `http://127.0.0.1`) and only while
-the test waits for it. Your secret credential never reaches the page.
+the test waits for it. Your secret credential never reaches the page. The address works once:
+the browser that opens it first keeps the page, and anyone who opens it after that sees only
+"already open". Another account on this computer that reads the address before your browser
+opens it could get there first, so run page steps when no one else is using the computer.
 
 ## 5. When a test waits
 
@@ -323,14 +332,20 @@ drive the page over HTTP from a second command, as the page itself would:
 
 ```
 url=http://127.0.0.1:PORT/RANDOM/          # from the engine's output
-token=$(curl -s "$url" | sed -n 's/.*"token": "\([0-9a-f]*\)".*/\1/p')
-curl -s -H "Origin: ${url%/*/}" -H 'Content-Type: application/json' \
+jar=$(mktemp)                              # the page's cookie, as a browser keeps it
+token=$(curl -s -c "$jar" -b "$jar" "$url" | sed -n 's/.*"token": "\([0-9a-f]*\)".*/\1/p')
+curl -s -b "$jar" -H "Origin: ${url%/*/}" -H 'Content-Type: application/json' \
   -d '{"token":"'"$token"'","answers":{"3.2":"yes","3.3":"cannot tell"}}' "${url}answers"
+rm "$jar"
 ```
 
-Walk the other page paths too: `GT_PAGE_SECONDS=5` for a page whose time runs out, and an event
-`{"token":...,"kind":"failed","reason":"..."}` posted to `${url}event` for a component that did
-not load. A person checks the page itself in a browser in practice mode before the real run. Steps already done are not
+Use the same jar for every request and the token of the last load: the address alone opens the
+page only once, and a reload gives a new token. Walk the other page paths too:
+`GT_PAGE_SECONDS=5` for a page whose time runs out, and events posted to `${url}event` with the
+same token: `{"token":...,"kind":"failed","reason":"..."}` for a component that did not load,
+`"kind":"reported","what":"..."` for an error it reported while working, and
+`"kind":"left","to":"https://checkout.payments.example/verify"` then `"kind":"closed"`, with
+`GT_PAGE_GRACE=1`, for a page that went to another address. A person checks the page itself in a browser in practice mode before the real run. Steps already done are not
 repeated, so use a fresh state folder, or `redo`, for each walk.
 
 ### Updating the runner

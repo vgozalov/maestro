@@ -17,7 +17,7 @@ gtPage.component({
     result.setAttribute("role", "status");
     form.addEventListener("submit", function (event) {
       event.preventDefault();
-      var declined = input.value.replace(/\D/g, "") === "4000000000000002";
+      var declined = input.value.replace(/\D/g, "") === "9999000000000402";
       result.textContent = declined ? "Declined: this card was declined." : "Paid.";
     });
     form.append(label, pay, result);
@@ -25,10 +25,11 @@ gtPage.component({
     gt.loaded();
   },
   real: function (gt) {
-    gt.loadScript("https://js.payments.example/v1/card-form.js").then(function () {
+    gt.loadScript("https://js.payments.example/v1/card-form.js", function () {
       var form = window.XpCardForm.mount(gt.mount, { publishableKey: gt.values.publishable, session: gt.values.session });
       form.on("ready", gt.loaded);
-      form.on("error", function (event) { gt.failed("the card form reported " + event.code); });
+      form.on("error", function (event) { gt.reported("the card form reported " + event.code); });
+      form.on("redirect", function (event) { gt.left(event.url); });
     });
   }
 });

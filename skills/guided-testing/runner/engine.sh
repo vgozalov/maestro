@@ -548,7 +548,7 @@ gt_setup() {
 
 gt_check() {
   local line
-  gt_build_catalog
+  GT_CHECKING=1 gt_build_catalog
   while IFS= read -r line; do gt_warn "$line"; done < "$GT_WARNINGS"
   if [ -s "$GT_PROBLEMS" ]; then
     gt_bad "Problems:"
