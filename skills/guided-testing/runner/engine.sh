@@ -18,6 +18,8 @@ GT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 . "$GT_DIR/rows.sh"
 # shellcheck source=credential.sh
 . "$GT_DIR/credential.sh"
+# shellcheck source=page.sh
+. "$GT_DIR/page.sh"
 
 gt_help() {
   cat <<'HELP'
@@ -109,6 +111,7 @@ gt_scan_test() {
       echo "$where: step_$step sends a POST without --idem, so a rerun after a stop may create it twice" >> "$GT_WARNINGS"
     fi
   done < <(awk -F '\t' -v t="$1" '$1 == t && !seen[$3]++ { print $3 }' "$GT_CATALOG")
+  gt_page_scan "$1" "$where"
 }
 
 gt_build_catalog() {
@@ -180,8 +183,9 @@ gt_run() {
   fi
   gt_load_test "$n" "$file"
   printf '\n%s\n  About %s minutes.\n\n' "$(gt_paint 1 "Test $n. $TEST_TITLE")" "${TEST_MINUTES:-a few}"
-  trap 'rm -f "$GT_PENDING"' EXIT
-  trap 'rm -f "$GT_PENDING"; exit 130' INT
+  trap 'gt_page_end; rm -f "$GT_PENDING"' EXIT
+  trap 'gt_page_end; rm -f "$GT_PENDING"; exit 130' INT
+  trap 'gt_page_end; rm -f "$GT_PENDING"; exit 143' TERM HUP
   steps=$(awk -F '\t' -v t="$n" '$1 == t && !seen[$3]++ { print $3 }' "$GT_CATALOG")
   for step in $steps; do
     now=$(gt_now)
@@ -190,7 +194,7 @@ $(gt_step_info "$step")
 EOF
     if [ "$st" = "done" ]; then gt_say "Already done: step $step."; continue; fi
     if [ "$st" != waiting ] || [ "$due" -le "$now" ] || [ "$flag" = --now ]; then
-      GT_STEP=$step GT_ASKED="" GT_LIMIT_END="" GT_EVENT_AT="" GT_EVENT_ROW=""
+      GT_STEP=$step GT_ASKED="" GT_LIMIT_END="" GT_EVENT_AT="" GT_EVENT_ROW="" GT_PAGE_SESSION="" GT_PAGE_SESSION_JQ=""
       : > "$GT_PENDING"
       "step_$step"
       [ ! -f "$GT_RUN/author-error" ] || exit 1

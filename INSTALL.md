@@ -11,7 +11,7 @@ What gets installed:
 | `parallel-plans`, `parallel-build`, `parallel-briefs` | Plans whose tasks own their files, a build that runs them in parallel waves with reviews, and briefs for ad-hoc parallel work. |
 | `executing-plans`, `requesting-code-review`, `using-git-worktrees`, `finishing-a-development-branch`, `test-driven-development`, `systematic-debugging`, `verification-before-completion` | The skills the build hands off to: inline execution, the final code review, worktree setup, finishing the branch, and the test-first, root-cause and verify-before-claiming disciplines. |
 | `wrap-up`, `create-sprint` | Session wrap-up, and a verification sprint from a plan. |
-| `guided-testing` | Scripted checks against a real service's sandbox that a person runs in their own terminal with their own credentials, collected into one results file. |
+| `guided-testing` | Scripted checks against a real service's sandbox that a person runs in their own terminal with their own credentials, collected into one results file. Page steps test a service's embedded components in a local page (they need `python3`). |
 
 Release: `v1.3.0`. Use the tag in every command below so the skills, the agent and the scripts match.
 

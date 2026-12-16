@@ -21,6 +21,8 @@ You need:
   and where to find it. It must be the sandbox or test-mode one.
 - `bash`, `curl` and `jq`, which a Mac or Linux machine normally has. If a command says
   `jq: command not found`, ask the agent or your administrator to install `jq`.
+- For a test that opens a page in your browser: `python3` (a Mac asks to install it the first
+  time; say yes) and a browser such as Safari, Chrome or Firefox.
 - Time: each test says "About N minutes". Some tests wait, and you can leave them and come back.
 
 ## 1. Open the project folder
@@ -107,6 +109,38 @@ inconclusive and the agent will ask again. A test ends with a verdict line and a
 
 Times in the terminal are in your own time zone. The results file uses UTC.
 
+### When a test opens a page
+
+Some tests check something that shows only inside the service's own form or widget. They open a
+small page in your browser that holds it. First, some ask for the service's publishable key, a
+key that is meant to be public, at the same kind of hidden prompt as step 3. A live key, or the
+secret credential pasted here by mistake, is refused. Then the terminal shows:
+
+```
+  ✓ A page has opened in your browser. Do what it says there, one step at a time, then press Send answers.
+  If no page opened, copy this address into Safari, Chrome or Firefox: http://127.0.0.1:52341/9f3c.../
+  The page stops at Dec 16 10:58 CST. Ctrl-C here stops it, and nothing from this step is saved.
+```
+
+The page shows one thing at a time in a box: first "Do this" (what to do in the form or widget
+below the box), then each question, then "Check your answers, then send them". Choose what you
+actually saw; if you are not sure, choose "cannot tell". Back goes to the previous box. Tab,
+the arrow keys and Enter work everywhere, and the page fits a phone-sized window. After "Send
+answers" the page says "Saved"; go back to the terminal, where the test carries on.
+
+- If the form or widget does not load, the page says so and what to do: check that the computer
+  is online, turn off any ad or content blocker for the page, reload it. If it still does not
+  load, answer with what you see and send: those answers are saved as inconclusive, not as a no.
+- If you close the page by mistake, open the address again within 30 seconds and carry on.
+  Otherwise, and when the page's time runs out, the test saves what you had answered as
+  inconclusive. The agent may ask you for `gt redo N ROW`.
+- If the page says an answer looks like a key or a secret, type it again without it.
+- In practice the page says PRACTICE at the top and shows a stand-in instead of the service's
+  form. It contacts nothing outside your computer.
+
+The page runs only on your computer (the address starts with `http://127.0.0.1`) and only while
+the test waits for it. Your secret credential never reaches the page.
+
 ## 5. When a test waits
 
 Some answers take time, such as an event the service should send within 30 minutes. The test
@@ -144,6 +178,8 @@ not extend it. You can close the terminal and come back.
 | `gt: command not found` | This terminal has not run start.sh. | Do step 3. |
 | `No answer: the input ended.` or you pressed Ctrl-C | The test was interrupted. Steps finished before it are kept; the step that was running was not saved. | Type the same `gt N` again. |
 | `Fix these first` and a list | The agent's test file has a problem. | Tell the agent, with the lines. Not your mistake. |
+| `This step opens a page, and that needs python3` | `python3` is not installed. | Install it (on a Mac, run `python3` once and accept the install), then the same `gt N`. |
+| `The page did not start` | The local page could not start. Nothing from the step was saved. | Type the same `gt N` again; if it says the same, tell the agent, with the line. |
 | `inconclusive` rows, or `unexpected refusal: HTTP 400 ...` in the results | The service refused something the test did not expect. Usually the request is wrong. It does not mean the service "said no". | Nothing now. Send the results; the agent fixes the request and may ask for `gt redo N ROW`. |
 | `Limit reached for 2.2: ...` | The wait ran out. This is the recorded answer. | Nothing. |
 
@@ -212,6 +248,10 @@ stay saved; start again from step 3 to continue another day.
   in a command line, an environment variable, a file, the shell history or any log. Before saving
   or printing anything, the script replaces the exact credential with `REDACTED`, and anything
   shaped like the service's keys.
+- A page step's answers travel from the page to its local server in memory, then through a
+  private file in the state folder that is deleted at once. The page gets only the publishable
+  key and the short-lived session value it needs, never the credential, and the session value
+  is never saved.
 - One limit: each raw reply from the service sits briefly in a private file (readable only by you)
   inside the state folder, until it has been checked and redacted, then it is deleted. If the
   computer loses power or the terminal is killed at that moment, the file stays until the next
@@ -254,7 +294,9 @@ set `GT_PRACTICE_FAIL='LABEL=OUTCOME;LABEL=OUTCOME'` where `LABEL` is the first 
   `GT_PRACTICE_FAIL='payment-declined=404:not_found:no such payment' gt 1`
 
 Environment the engine reads, none of it secret: `GT_STATE_HOME` (default `$HOME/.guided-testing`),
-`GT_NOW` (epoch seconds, for tests), `GT_PRACTICE_FAIL`, `GT_BASH`.
+`GT_NOW` (epoch seconds, for tests), `GT_PRACTICE_FAIL`, `GT_BASH`, `CI` (set: no browser opens),
+and for page steps `GT_PAGE_SECONDS` (the page's limit in seconds instead of its minutes) and
+`GT_PAGE_GRACE` (seconds a closed page may be reopened, default 30).
 
 ### For the agent: a practice run
 
@@ -274,7 +316,21 @@ rm -r "$state" "$fresh"
 ```
 
 Walk every test, every refusal path (`GT_PRACTICE_FAIL`), and the wait path (answer "not yet",
-sleep past the limit, run again), and read the practice `results.md`. Steps already done are not
+sleep past the limit, run again), and read the practice `results.md`.
+
+A page step opens no browser without a terminal. The engine prints the page's address and waits;
+drive the page over HTTP from a second command, as the page itself would:
+
+```
+url=http://127.0.0.1:PORT/RANDOM/          # from the engine's output
+token=$(curl -s "$url" | sed -n 's/.*"token": "\([0-9a-f]*\)".*/\1/p')
+curl -s -H "Origin: ${url%/*/}" -H 'Content-Type: application/json' \
+  -d '{"token":"'"$token"'","answers":{"3.2":"yes","3.3":"cannot tell"}}' "${url}answers"
+```
+
+Walk the other page paths too: `GT_PAGE_SECONDS=5` for a page whose time runs out, and an event
+`{"token":...,"kind":"failed","reason":"..."}` posted to `${url}event` for a component that did
+not load. A person checks the page itself in a browser in practice mode before the real run. Steps already done are not
 repeated, so use a fresh state folder, or `redo`, for each walk.
 
 ### Updating the runner

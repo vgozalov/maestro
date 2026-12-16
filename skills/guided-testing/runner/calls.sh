@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+# shellcheck disable=SC2034
 # Secret detection and redaction, gt_call (practice replies or the real transport), the call
 # log and the reply helpers. Sourced by engine.sh.
 
@@ -20,6 +21,9 @@ gt_has_secret() {
   if [ -n "${GT_CREDENTIAL:-}" ]; then
     case $1 in *"$GT_CREDENTIAL"*) return 0 ;; esac
   fi
+  if [ -n "${GT_PAGE_SESSION:-}" ]; then
+    case $1 in *"$GT_PAGE_SESSION"*) return 0 ;; esac
+  fi
   printf '%s\n' "$1" | gt_grep_secret -q
 }
 
@@ -27,13 +31,12 @@ gt_file_has_secret() {
   { set +x; } 2>/dev/null
   local text
   gt_grep_secret -q "$1" && return 0
-  [ -n "${GT_CREDENTIAL:-}" ] || return 1
+  [ -n "${GT_CREDENTIAL:-}${GT_PAGE_SESSION:-}" ] || return 1
   text=$(cat "$1")
-  case $text in *"$GT_CREDENTIAL"*) return 0 ;; esac
-  return 1
+  gt_has_secret "$text"
 }
 
-# Filter: every secret pattern, then the exact credential, becomes REDACTED.
+# Filter: every secret pattern, then the exact credential and page session, becomes REDACTED.
 gt_redact() {
   local p args=()
   while IFS= read -r p; do args+=(-e "s${GT_DELIM}${p}${GT_DELIM}REDACTED${GT_DELIM}g"); done < <(gt_patterns)
@@ -69,6 +72,13 @@ gt_practice_outcome() {
   printf '%s' "${rest%%;*}"
 }
 
+# A page session value is taken from the reply in memory, then redacted like the credential.
+gt_session_from() {
+  [ -n "${GT_CALL_SESSION_JQ:-}" ] || return 0
+  GT_PAGE_SESSION=$(printf '%s\n' "$1" | jq -r "($GT_CALL_SESSION_JQ) | strings" 2>/dev/null | head -n 1)
+  [[ ${#GT_PAGE_SESSION} -le 4096 && $GT_PAGE_SESSION != *[[:space:][:cntrl:]]* ]] || GT_PAGE_SESSION=""
+}
+
 gt_practice_call() {
   local fail err msg
   GT_PR_CODE="" GT_PR_BODY=""
@@ -94,6 +104,7 @@ gt_practice_call() {
     GT_PR_CODE=200 GT_PR_BODY='{}'
   fi
   GT_HTTP=$GT_PR_CODE
+  case $GT_HTTP in 2[0-9][0-9]) gt_session_from "$GT_PR_BODY" ;; esac
   printf '%s\n' "$GT_PR_BODY" | gt_redact > "$GT_REPLY"
 }
 
@@ -123,16 +134,19 @@ gt_url_problem() {
 }
 
 gt_call() {
-  local form="" expect="" idem="" key="" label method path body again="" rc=0 why="" p
+  local form="" expect="" idem="" key="" label method path body again="" rc=0 why="" p out
+  GT_CALL_SESSION_JQ=""
   while :; do
     case ${1:-} in
       --form) form=1; shift ;;
       --expect-refusal) expect=${2:-}; shift 2 ;;
       --idem) idem=${2:-}; shift 2 ;;
+      --session) GT_CALL_SESSION_JQ=${2:-}; shift 2; [ -n "$GT_CALL_SESSION_JQ" ] || gt_author_error "gt_call --session wants a jq path such as .client_secret" ;;
       *) break ;;
     esac
   done
   [ $# -ge 3 ] || gt_author_error "gt_call needs LABEL METHOD PATH [BODY]"
+  [ -z "$GT_CALL_SESSION_JQ" ] || GT_PAGE_SESSION_JQ=$GT_CALL_SESSION_JQ GT_PAGE_SESSION="" GT_PAGE_SESSION_NOTE=""
   case $expect in "" | [0-9][0-9][0-9] | [0-9][0-9][0-9]:?*) ;; *) gt_author_error "gt_call --expect-refusal wants STATUS[:CODE], not $expect" ;; esac
   label=$1 method=$2 path=$3 body=${4:-}
   case $path in /*) ;; *) gt_author_error "gt_call $label: PATH must start with /, not $path" ;; esac
@@ -148,7 +162,9 @@ gt_call() {
   else
     p=$(gt_url_problem)
     [ -z "$p" ] || gt_author_error "service.sh: $p"
-    GT_HTTP=$(gt_transport "$method" "$GT_BASE_URL$path" "$form" "$body" "$key" "$GT_REPLY") || rc=$?
+    out=$(gt_transport "$method" "$GT_BASE_URL$path" "$form" "$body" "$key" "$GT_REPLY") || rc=$?
+    GT_HTTP=${out%%"$GT_NL"*}
+    [ "$out" = "$GT_HTTP" ] || GT_PAGE_SESSION=${out#*"$GT_NL"}
     touch "$GT_REPLY"
     gt_redact < "$GT_REPLY" > "$GT_REPLY.tmp"
     cat "$GT_REPLY.tmp" > "$GT_REPLY"
@@ -173,6 +189,10 @@ gt_call() {
   fi
   GT_ERROR=$(gt_jq "${GT_ERROR_JQ:-empty}")
   GT_ERROR_MESSAGE=$(gt_jq "${GT_MESSAGE_JQ:-empty}")
+  if [ -n "$GT_CALL_SESSION_JQ" ] && [ -z "$GT_PAGE_SESSION" ]; then
+    GT_PAGE_SESSION_NOTE="the reply had no value at $GT_CALL_SESSION_JQ"
+    [ "$GT_RESULT" != refused ] || GT_PAGE_SESSION_NOTE="refused: HTTP $GT_HTTP${GT_ERROR:+ $GT_ERROR}"
+  fi
   GT_EXPECTED=0
   if [ "$GT_RESULT" = refused ] && [ -n "$expect" ] && [ "$GT_HTTP" = "${expect%%:*}" ]; then
     case $expect in

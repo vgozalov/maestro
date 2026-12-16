@@ -1,0 +1,36 @@
+<!--
+  The component part of a page step: copy to pages/NAME.html and name it in the test's
+  PAGE_<step> array ("page: NAME.html"). The runner puts this below its own page, which shows the
+  practice banner, the do: lines and the questions one at a time, and sends the answers.
+
+  gtPage.component({ practice, real }) runs one of the two:
+    practice(gt)  a stand-in that looks like the component and contacts nothing (practice mode
+                  blocks every outside address, so a real script would fail here anyway)
+    real(gt)      loads the service's own script and mounts its component
+  gt.mount         the element to mount the component in
+  gt.values        publishable (with "key: publishable") and session (from gt_call --session)
+  gt.loadScript(u) loads the service's script; if it fails, the page says what to do next
+  gt.loaded()      call when the component says it is ready
+  gt.failed(why)   call when the component reports an error: the rows become inconclusive
+
+  Copy the script address, the init call and the event names from the service's current
+  documentation, and cite that page in TEST_DOCS.
+-->
+<script>
+gtPage.component({
+  practice: function (gt) {
+    var box = document.createElement("div");
+    box.textContent = "Stand-in for the service's widget.";
+    gt.mount.appendChild(box);
+    gt.loaded();
+  },
+  real: function (gt) {
+    gt.loadScript("https://js.service.example/v1/widget.js").then(function () {
+      var widget = window.ServiceWidget.create({ publishableKey: gt.values.publishable, session: gt.values.session });
+      widget.on("ready", gt.loaded);
+      widget.on("error", function (event) { gt.failed("the widget reported " + event.code); });
+      widget.mount(gt.mount);
+    });
+  }
+});
+</script>

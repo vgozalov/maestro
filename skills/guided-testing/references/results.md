@@ -100,6 +100,11 @@ one. Find the cause:
 - "the person could not tell" or `cannot tell`: the question or where to look was unclear. Rewrite
   it (or ask a different source) and ask for a redo.
 - "no ... was made, so there was nothing to look for": an earlier row failed; fix that first.
+- A page step's row: `the component did not load: ...` (its script or the component failed:
+  check the script address and the service's page requirements, such as allowed origins),
+  `the page was closed before the answers were sent` or `the page's N-minute limit passed ...`
+  (the detail has the last answer on the page, which is not a result), `no session for the
+  page` (fix the session call first). Ask for `gt redo N ROW` once fixed.
 - A step that says a previous row was not observed: follow the chain back to the first
   inconclusive row.
 

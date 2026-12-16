@@ -106,3 +106,23 @@ test_references_use_the_fictional_vocabulary() {
   done < <(grep -rhoE 'https://[^ )`"'\'']+' "$SKILL_DIR/SKILL.md" "$SKILL_DIR/references")
   [ -z "$bad" ] || fail "URLs not on a .example host:$bad"
 }
+
+test_page_steps_are_documented() {
+  local skill body run
+  skill=$(cat "$SKILL_DIR/SKILL.md")
+  body=$(cat "$SKILL_DIR/references/writing-tests.md")
+  run=$(cat "$SKILL_DIR/references/running.md")
+  assert_contains "$skill" "embedded component or hosted widget" "trigger phrase"
+  assert_contains "$skill" "templates/page.html" "template page"
+  [ -f "$SKILL_DIR/templates/page.html" ] || fail "templates/page.html missing"
+  assert_contains "$body" "## Page steps" "authoring section"
+  assert_contains "$body" "minutes: N" "the time limit"
+  assert_contains "$body" "gt_call --session" "the session value"
+  assert_contains "$body" "http://127.0.0.1" "test mode and the local origin"
+  assert_contains "$body" "cite in \`TEST_DOCS\`" "cite the service's page requirements"
+  assert_contains "$body" "Cross-Origin-Opener-Policy" "no header hides a popup"
+  assert_contains "$body" "never reads as a \"no\"" "honest results"
+  assert_contains "$run" "### When a test opens a page" "what the person sees"
+  assert_contains "$run" "If no page opened" "what to do when no page opened"
+  assert_contains "$run" "GT_PAGE_SECONDS" "agent knobs"
+}

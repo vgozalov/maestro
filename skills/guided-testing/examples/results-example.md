@@ -2,8 +2,8 @@
 
 - Built: 2026-12-11 15:23 UTC, runner v1
 - Run tag: r20261211144000-4821
-- Rows up to: #14, saved 2026-12-11 15:22 UTC
-- Tests: 2 (1 holds, 1 does not hold, 0 inconclusive, 0 waiting, 0 incomplete, 0 not run)
+- Rows up to: #18, saved 2026-12-11 15:22 UTC
+- Tests: 3 (2 holds, 1 does not hold, 0 inconclusive, 0 waiting, 0 incomplete, 0 not run)
 
 ## Summary
 
@@ -11,6 +11,7 @@
 | --- | --- | --- | --- | --- |
 | 1 | A payment made with the decline test method is refused with HTTP 402 and error code payment_refused, and the attempt shows in the dashboard. | payments spec, section Payment refusals | holds | not needed |
 | 2 | The sandbox delivers payment.settled to the registered endpoint within 30 minutes of the event. | payments spec, section Webhook delivery | does not hold | **TRIGGERED**: Poll GET /api/v1/webhook-events every minute for events the endpoint missed. |
+| 3 | The embedded card form shows a declined test card as a message inside the form, with no popup, new tab or redirect. | checkout spec, section Card form | holds | not needed |
 
 ## Fallbacks triggered
 
@@ -63,6 +64,21 @@ Earlier values:
 | 2.2 | waiting | the payment.settled delivery | 2026-12-11 14:50 | 2026-12-11 14:56 |
 | 2.2 | waiting | the payment.settled delivery | 2026-12-11 14:56 | 2026-12-11 15:03 |
 | 2.2 | waiting | the payment.settled delivery | 2026-12-11 15:03 | 2026-12-11 15:21 |
+
+## Test 3. Does the embedded card form show a declined card inside the page?
+
+- Assumption: The embedded card form shows a declined test card as a message inside the form, with no popup, new tab or redirect.
+- Spec: checkout spec, section Card form
+- Fallback if it does not hold: Send the buyer to the hosted payment page and read the result from the payment, not from the form.
+- Requests checked against: https://docs.payments.example/api/form-sessions and https://docs.payments.example/card-form (test mode accepts a page served from 127.0.0.1; checked 2026-12-16)
+- Verdict: **holds**: the card form showed inside the page and showed the decline inside the form, with no popup, new tab or redirect
+
+| Row | Question | Outcome | Answer | Detail | Saved (UTC) |
+| --- | --- | --- | --- | --- | --- |
+| 3.1 | Card form session for a 10.00 payment: HTTP status and id | observed | HTTP 201 \| fs_ex_1 open |  | 2026-12-11 15:21 |
+| 3.2 | Did the card form show inside the page? | observed | yes |  | 2026-12-11 15:21 |
+| 3.3 | What did the form show after Pay with the decline test card? | observed | a declined message inside the form |  | 2026-12-11 15:21 |
+| 3.4 | Did a popup or new tab open, or did the page send you away? | observed | no |  | 2026-12-11 15:21 |
 
 ## Notes
 
