@@ -134,15 +134,15 @@ gtt_page_start() {
 }
 
 # gtt_http METHOD URL [CURL ARGS...]: prints the status; the body goes to http.body, the
-# headers to http.head.
+# headers to http.head. Cookies live in GTT_JAR (default http.cookies), one jar per browser.
 gtt_http() {
-  local method=$1 url=$2
+  local method=$1 url=$2 jar=${GTT_JAR:-http.cookies}
   shift 2
-  "$GTT_REAL_CURL" -s -g --path-as-is -X "$method" -D http.head -o http.body -w '%{http_code}' "$@" "$url"
+  "$GTT_REAL_CURL" -s -g --path-as-is -b "$jar" -c "$jar" -X "$method" -D http.head -o http.body -w '%{http_code}' "$@" "$url"
 }
 
-# gtt_page_token: loads the page as a browser would and prints its one-time token. No tool reads
-# the page, so tool shims see only what the engine gives them.
+# gtt_page_token: loads the page as a browser would and prints the token of that load. No tool
+# reads the page, so tool shims see only what the engine gives them.
 gtt_page_token() {
   local page
   gtt_http GET "$GTT_URL" > /dev/null

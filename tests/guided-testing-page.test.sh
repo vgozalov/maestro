@@ -14,6 +14,7 @@ T=1797000000
 CRED=xp_test_CRED0001SECRET
 SESSION=xpcs_SESSION0001VALUE
 PUBLIC=xp_pub_test_PUBLIC0001
+TAB=$'\t'
 
 # A practice suite: the example service and card form page, plus one page test.
 setup_page() {
@@ -84,20 +85,49 @@ test_page_answers_are_saved_as_rows() {
   assert_clean
 }
 
-test_token_is_one_time_and_belongs_to_the_last_page_served() {
+test_token_belongs_to_the_last_page_load() {
   local first second
   setup_page
   gtt_page_start -- --practice 1 || fail "no page address"
   first=$(gtt_page_token)
   second=$(gtt_page_token)
   [ -n "$first" ] && [ "$first" != "$second" ] || fail "each page load gets its own token"
-  assert_eq 403 "$(answers '{"1.1":"yes"}' "$first")" "the token of an earlier load"
+  assert_eq 409 "$(answers '{"1.1":"yes"}' "$first")" "the token of an earlier load"
+  assert_contains "$(cat http.body)" '"replaced"' "the older tab learns it was replaced"
+  assert_contains "$(cat "$SKILL_DIR/runner/page.html")" "opened again in another tab" "and says so, not that the terminal stopped"
   assert_eq 403 "$(answers '{"1.1":"yes"}' 0123456789abcdef0123456789abcdef)" "a made-up token"
   assert_eq 403 "$(gtt_http POST "${GTT_URL}answers" -H "Origin: $GTT_ORIGIN" -H 'Content-Type: application/json' --data-binary '{"answers":{}}')" "no token"
   assert_eq 200 "$(answers '{"1.1":"yes","1.2":"declined"}' "$second")" "the current token"
   gtt_page_wait || fail "engine: $(cat page-run.out)"
-  assert_eq 000 "$(answers '{"1.1":"no"}' "$second")" "the token is spent and the server is gone"
+  assert_eq 000 "$(answers '{"1.1":"no"}' "$second")" "the server is gone"
   assert_eq yes "$(col 1.1 6)" "the first answers stand"
+}
+
+# The address alone opens the page once. After that it needs the browser's cookie from that load.
+test_first_load_wins_and_the_address_alone_gives_nothing_after_it() {
+  local tok head
+  setup_page
+  sed -i.bak 's/"minutes: 15"/"minutes: 15" "key: publishable"/' "$GTT_DIR/tests/01-page.sh"
+  gtt_page_start -- --practice 1 || fail "no page address"
+  assert_eq 200 "$(gtt_http GET "$GTT_URL")" "the first load"
+  head=$(tr -d '\r' < http.head)
+  assert_contains "$head" "Set-Cookie: " "the first load gets a cookie"
+  for t in HttpOnly "SameSite=Strict" "Path=${GTT_URL#"$GTT_ORIGIN"}"; do assert_contains "$head" "$t" "cookie $t"; done
+  tok=$(gtt_page_token)
+  [ -n "$tok" ] || fail "a reload in the same browser gets the page"
+  for jar in other.cookies third.cookies; do
+    assert_eq 409 "$(GTT_JAR=$jar gtt_http GET "$GTT_URL")" "another browser: $jar"
+    assert_contains "$(cat http.body)" "already open in another tab or browser" "the second browser is told"
+    for t in '"token"' practice-publishable-key gtConfig; do assert_not_contains "$(cat http.body)" "$t" "no $t"; done
+    assert_not_contains "$(tr -d '\r' < http.head)" "Set-Cookie" "no cookie for a later load"
+  done
+  assert_eq 403 "$(GTT_JAR=other.cookies gtt_page_post answers '{"answers":{"1.1":"no","1.2":"forged"}}' "$tok")" "a token without the cookie"
+  assert_eq 403 "$(GTT_JAR=other.cookies gtt_page_post event '{"kind":"draft","answers":{"1.2":"forged"}}' "$tok")" "an event without the cookie"
+  assert_eq 403 "$(gtt_http POST "${GTT_URL}answers" -H 'Content-Type: application/json' --data-binary "{\"token\":\"$tok\",\"answers\":{}}")" "the cookie and token without Origin"
+  assert_eq 200 "$(gtt_page_post answers '{"answers":{"1.1":"yes","1.2":"declined"}}' "$tok")" "the first browser sends"
+  gtt_page_wait || fail "engine: $(cat page-run.out)"
+  assert_eq "yes|declined" "$(col 1.1 6)|$(col 1.2 6)" "only the first browser's answers"
+  assert_contains "$(cat page-run.out)" "already open in another tab or browser" "the terminal says what that message means"
 }
 
 test_host_and_origin_are_checked() {
@@ -177,11 +207,12 @@ test_closed_page_records_inconclusive_and_a_reopened_page_carries_on() {
 }
 
 test_component_that_did_not_load_is_inconclusive_never_a_no() {
-  local out
+  local out tok
   setup_page
   gtt_page_start -- --practice 1 || fail "no page address"
-  assert_eq 200 "$(gtt_page_post event '{"kind":"failed","reason":"its script did not load from js.payments.example"}')" "failed"
-  assert_eq 200 "$(answers '{"1.1":"no","1.2":"nothing showed"}')" "answers"
+  tok=$(gtt_page_token)
+  assert_eq 200 "$(gtt_page_post event '{"kind":"failed","reason":"its script did not load from js.payments.example"}' "$tok")" "failed"
+  assert_eq 200 "$(answers '{"1.1":"no","1.2":"nothing showed"}' "$tok")" "answers from the same load"
   gtt_page_wait || fail "engine: $(cat page-run.out)"
   out=$(cat page-run.out)
   assert_eq "inconclusive|the component did not load: its script did not load from js.payments.example|answer on the page: no, so this does not answer the question" \
@@ -256,7 +287,7 @@ test_practice_page_is_marked_and_stays_on_this_computer() {
   answers '{"1.1":"yes","1.2":"declined"}' > /dev/null
   gtt_page_wait || fail "engine"
   [ ! -e curl.called ] || fail "practice called curl"
-  if grep -E '^(import|from) ' "$SKILL_DIR/runner/page-server.py" | grep -vE '^import (hmac|json|os|re|secrets|signal|sys|time)$|^from http.server import BaseHTTPRequestHandler, HTTPServer$' > imports.txt; then
+  if grep -E '^(import|from) ' "$SKILL_DIR/runner/page-server.py" | grep -vE '^import (hmac|json|os|re|secrets|signal|sys|threading|time|warnings)$|^from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer$' > imports.txt; then
     fail "the page server imports more than it needs to serve: $(cat imports.txt)"
   fi
 }
@@ -355,6 +386,7 @@ PAGE_one=(
   "ask: 2.3|Is 2.3 here?|yes|no"
   "ask: 2.2|Did it show?|yes|no"
   "ask: 2.2|Again?"
+  "left: 2.9"
   "colour: blue"
 )
 PAGE_two=("page: Card Form.html" "minutes: 0" "key: secret")
@@ -373,7 +405,8 @@ EOF
     "PAGE_one: ask 2.3 is not a row of step one (its rows: 2.1 2.2)" \
     "PAGE_one: ask 2.2 is declared twice" \
     "PAGE_one: ask 2.1 has an empty choice or its own cannot tell (the page adds cannot tell)" \
-    "PAGE_one: \"colour: blue\" is not page:, minutes:, key:, do: or ask:" \
+    "PAGE_one: left: 2.9 is not one of this page's ask: rows" \
+    "PAGE_one: \"colour: blue\" is not page:, minutes:, key:, do:, ask: or left:" \
     "PAGE_two: page Card Form.html is not a file name like card-form.html" \
     "PAGE_two: minutes is whole minutes from 1 to 240, not 0" \
     "PAGE_two: key is publishable, not secret" \
@@ -427,7 +460,7 @@ test_secrets_stay_off_the_page_server_and_out_of_rows() {
   sent='{"3.2":"yes","3.3":"it said '"$SESSION"'","3.4":"no"}'
   assert_eq 422 "$(answers "$sent")" "the session sent back is refused"
   assert_eq 200 "$(gtt_page_post event '{"kind":"loaded"}')" "loaded"
-  assert_eq 200 "$(answers '{"3.2":"yes","3.3":"a declined message inside the form","3.4":"no"}')" "answers"
+  assert_eq 200 "$(answers '{"3.2":"yes","3.3":"a declined message inside the form","3.4":"no","3.5":"no","3.6":"no"}')" "answers"
   gtt_page_wait || fail "engine: $(cat page-run.out)"
   assert_contains "$(cat page-run.out)" "Verdict: holds" "verdict: $(cat page-run.out)"
   gtt_engine_cred "$CRED" send > /dev/null
@@ -472,4 +505,169 @@ test_refused_session_call_records_inconclusive_and_opens_no_page() {
   assert_eq "inconclusive|no session for the page, so it was not opened|the session call: refused: HTTP 400 invalid_amount" \
     "$(col 3.3 5)|$(col 3.3 6)|$(col 3.3 7)" "3.3"
   assert_contains "$out" "Verdict: inconclusive" "verdict"
+}
+
+test_a_reload_after_a_failed_load_starts_clean() {
+  local tok
+  setup_page
+  gtt_page_start -- --practice 1 || fail "no page address"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"failed","reason":"its script did not load from js.payments.example"}')" "failed"
+  tok=$(gtt_page_token)
+  assert_eq 200 "$(gtt_page_post event '{"kind":"loaded"}' "$tok")" "the reload loaded"
+  assert_eq 200 "$(answers '{"1.1":"yes","1.2":"Declined"}' "$tok")" "answers"
+  gtt_page_wait || fail "engine: $(cat page-run.out)"
+  assert_eq "observed|yes" "$(col 1.1 5)|$(col 1.1 6)" "the reload's answers stand"
+  assert_not_contains "$(gtt_rows)" "did not load" "no trace of the earlier load's failure"
+}
+
+test_an_error_the_component_reports_is_a_note_not_a_load_failure() {
+  local tok
+  setup_page
+  gtt_page_start -- --practice 1 || fail "no page address"
+  tok=$(gtt_page_token)
+  assert_eq 200 "$(gtt_page_post event '{"kind":"loaded"}' "$tok")" "loaded"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"reported","what":"card_declined: the card was declined"}' "$tok")" "reported"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"reported","what":"key xp_test_LEAK12345678"}' "$tok")" "a report with a secret in it"
+  assert_eq 200 "$(answers '{"1.1":"yes","1.2":"Declined"}' "$tok")" "answers"
+  gtt_page_wait || fail "engine: $(cat page-run.out)"
+  assert_eq "observed|yes|the component reported: card_declined: the card was declined; key REDACTED" \
+    "$(col 1.1 5)|$(col 1.1 6)|$(col 1.1 7)" "1.1 is what was seen, with the report as a note"
+  assert_eq observed "$(col 1.2 5)" "1.2"
+  assert_contains "$(cat page-run.out)" "Verdict: holds" "a reported error is not a load failure"
+  assert_not_contains "$(saved)" LEAK12345678 "saved files"
+}
+
+test_choice_answers_must_be_a_declared_choice() {
+  setup_page
+  gtt_page_start -- --practice 1 || fail "no page address"
+  assert_eq 422 "$(answers '{"1.1":"maybe","1.2":"Declined"}')" "an undeclared choice"
+  assert_contains "$(cat http.body)" '"choice": ["1.1"]' "the page is told which answer"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"draft","answers":{"1.1":"yes please","1.2":"Declined"}}')" "a draft"
+  kill -TERM "$GTT_PID"
+  gtt_page_wait > /dev/null || :
+  rm -rf "$(state)"
+  gtt_page_start GT_PAGE_SECONDS=2 -- --practice 1 || fail "no page address"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"draft","answers":{"1.1":"yes please","1.2":"Declined"}}')" "a draft"
+  gtt_page_wait || fail "engine"
+  assert_eq "inconclusive|no answer on the page" "$(col 1.1 5)|$(col 1.1 7)" "an undeclared choice in a draft is dropped"
+  assert_eq "answer on the page: Declined" "$(col 1.2 7)" "the text answer stays"
+  rm -rf "$(state)"
+  gtt_page_start -- --practice 1 || fail "no page address"
+  assert_eq 200 "$(answers '{"1.1":"no","1.2":"nothing"}')" "a declared choice"
+  gtt_page_wait || fail "engine"
+  assert_eq "observed|no" "$(col 1.1 5)|$(col 1.1 6)" "saved"
+}
+
+test_an_idle_connection_stalls_neither_send_nor_the_time_limit() {
+  local port start code
+  setup_page
+  gtt_page_start GT_PAGE_SECONDS=4 -- --practice 1 || fail "no page address"
+  port=${GTT_ORIGIN##*:}
+  start=$SECONDS
+  exec 7<> "/dev/tcp/127.0.0.1/$port"
+  code=$(gtt_http GET "$GTT_URL" --max-time 3)
+  assert_eq 200 "$code" "a page load next to an idle connection"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"draft","answers":{"1.1":"yes"}}')" "a draft next to an idle connection"
+  gtt_page_wait || fail "engine"
+  exec 7>&-
+  [ $((SECONDS - start)) -le 7 ] || fail "the 4-second limit fired after $((SECONDS - start)) seconds"
+  assert_eq "inconclusive|answer on the page: yes" "$(col 1.1 5)|$(col 1.1 7)" "the limit"
+}
+
+test_a_page_that_left_for_another_address_says_where() {
+  local out
+  setup_page
+  gtt_page_start GT_PAGE_GRACE=1 -- --practice 1 || fail "no page address"
+  tok=$(gtt_page_token)
+  assert_eq 200 "$(gtt_page_post event '{"kind":"draft","answers":{"1.1":"yes"}}' "$tok")" "draft"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"left","to":"https://checkout.payments.example/challenge?s=xp_test_LEAK12345678#top"}' "$tok")" "left"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"closed"}' "$tok")" "closed"
+  gtt_page_wait || fail "engine: $(cat page-run.out)"
+  out=$(cat page-run.out)
+  assert_contains "$out" "The page went to another address before the answers were sent" "terminal"
+  assert_eq "inconclusive|the page went to https://checkout.payments.example/challenge before the answers were sent|answer on the page: yes" \
+    "$(col 1.1 5)|$(col 1.1 6)|$(col 1.1 7)" "without a left: row every row is inconclusive"
+  assert_not_contains "$(saved)" LEAK12345678 "the address's query is not kept"
+  rm -rf "$(state)"
+  gtt_page_start GT_PAGE_GRACE=2 -- --practice 1 || fail "no page address"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"left","to":"https://checkout.payments.example/challenge"}')" "left"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"closed"}')" "closed"
+  assert_eq 200 "$(answers '{"1.1":"yes","1.2":"Declined"}')" "the person came back and sent"
+  gtt_page_wait || fail "engine"
+  assert_eq "observed|yes" "$(col 1.1 5)|$(col 1.1 6)" "a page loaded again after leaving carries on"
+}
+
+test_posix_classes_in_secret_patterns_work_on_the_page() {
+  setup_page
+  printf "GT_SECRET_PATTERNS+=('xpq_[[:alnum:]]{8,}' 'xpr_[[:digit:][:upper:]]{6,}')\n" >> "$GTT_DIR/service.sh"
+  gtt_page_start GT_PAGE_SECONDS=3 -- --practice 1 || fail "no page address"
+  assert_eq 422 "$(answers '{"1.1":"yes","1.2":"key xpq_ABCdef123"}')" "a POSIX class"
+  assert_eq 422 "$(answers '{"1.1":"yes","1.2":"key xpr_AB12CD"}')" "two POSIX classes in one bracket"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"draft","answers":{"1.2":"key xpq_ABCdef123"}}')" "draft"
+  gtt_page_wait || fail "engine"
+  assert_eq "answer on the page: key REDACTED" "$(col 1.2 7)" "the draft was redacted"
+}
+
+test_check_and_the_server_refuse_a_pattern_they_cannot_use() {
+  local out rc
+  setup_page
+  printf "GT_SECRET_PATTERNS+=('xpz_[[:nope:]]+')\n" >> "$GTT_DIR/service.sh"
+  out=$(gtt_engine --practice check) && rc=0 || rc=$?
+  assert_eq 1 "$rc" "check fails: $out"
+  assert_contains "$out" "the page server cannot use the secret pattern xpz_[[:nope:]]+" "check names the pattern"
+  out=$(printf 'shell\t%s\npage\t%s\npattern\txpz_[[:nope:]]+\n' "$GTT_DIR/page.html" "$GTT_DIR/pages/card-form.html" |
+    python3 -I "$GTT_DIR/page-server.py") || :
+  assert_contains "$out" "error${TAB}the page server cannot use the secret pattern xpz_[[:nope:]]+" "the server refuses to start"
+  assert_not_contains "$out" "url${TAB}" "and listens nowhere"
+}
+
+test_component_files_report_errors_through_the_runner() {
+  local f
+  for f in "$SKILL_DIR/templates/page.html" "$EXAMPLES/pages/card-form.html"; do
+    assert_not_contains "$(cat "$f")" ".then(" "${f##*/}: an error inside then() never reaches the page"
+    assert_contains "$(cat "$f")" 'gt.reported(' "${f##*/}: an error while working is reported, not a load failure"
+    assert_not_contains "$(cat "$f")" '4000 0000' "${f##*/}: no real provider's test card"
+  done
+  assert_contains "$(cat "$SKILL_DIR/runner/page.html")" "loadScript: function (src, then)" "loadScript takes the code to run"
+  assert_not_contains "$(cat "$SKILL_DIR/runner/page.html")" "pageshow" "no handler that no-store makes dead"
+  assert_not_contains "$(cat "$SKILL_DIR/runner/page-server.py")" '"opened"' "no event that never comes"
+  for f in "$SKILL_DIR/templates/page.html" "$EXAMPLES/tests/03-card-form.sh"; do
+    for q in "separate window or tab" "box open over this page" "page itself go to another address"; do
+      assert_contains "$(cat "$f")" "$q" "${f##*/}: its own question: $q"
+    done
+  done
+}
+
+# A session value no secret pattern matches, with characters that break naive quoting.
+ODD_SESSION='fs "odd" \ 100% done'
+odd_json() { local v=${1//\\/\\\\}; printf '%s' "${v//\"/\\\"}"; }
+
+test_an_odd_session_value_is_protected_by_exact_match() {
+  local j said reported draft
+  j=$(odd_json "$ODD_SESSION")
+  said="{\"answers\":{\"3.2\":\"yes\",\"3.3\":\"it said $j\"}}"
+  reported="{\"kind\":\"reported\",\"what\":\"rejected $j\"}"
+  draft="{\"kind\":\"draft\",\"answers\":{\"3.3\":\"it said $j\"}}"
+  real_suite
+  sed -i.bak 's/"ask: 3.3|What did the form show after you pressed Pay?|.*"/"ask: 3.3|What did the form show after you pressed Pay?"/' "$GTT_DIR/tests/03-card-form.sh"
+  printf '{"id":"fs_ex_1","status":"open","client_secret":"%s"}' "$j" > body.json
+  printf '%s\n' "$PUBLIC" > page.in
+  gtt_page_start GT_NOW=$T GT_PAGE_GRACE=1 -- 3 || fail "no page address: $(cat page-run.out)"
+  assert_eq 200 "$(gtt_http GET "$GTT_URL")" "page"
+  assert_contains "$(cat http.body)" "\"session\": \"$j\"" "the exact session value reaches the page"
+  tok=$(gtt_page_token)
+  assert_eq 422 "$(gtt_page_post answers "$said" "$tok")" "the session in an answer"
+  assert_contains "$(cat http.body)" '"secret": ["3.3"]' "the page is told which answer"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"loaded"}' "$tok")" "loaded"
+  assert_eq 200 "$(gtt_page_post event "$reported" "$tok")" "the session in a reported error"
+  assert_eq 200 "$(gtt_page_post event "$draft" "$tok")" "the session in a draft"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"closed"}' "$tok")" "closed"
+  gtt_page_wait || fail "engine: $(cat page-run.out)"
+  assert_eq "inconclusive|answer on the page: it said REDACTED; the component reported: rejected REDACTED" "$(col 3.3 5)|$(col 3.3 7)" "3.3"
+  assert_contains "$(cat "$(real_state)/calls.log")" '"client_secret":"REDACTED"' "the call log, where the reply holds the value JSON-escaped"
+  gtt_engine_cred "$CRED" send > /dev/null
+  for v in "$ODD_SESSION" "$j" 'odd\" \\'; do
+    assert_not_contains "$(saved)" "$v" "rows, calls.log and results.md: $v"
+    assert_not_contains "$(cat page-run.out)" "$v" "terminal: $v"
+  done
 }

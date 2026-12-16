@@ -6,7 +6,7 @@ TEST_TITLE="Is payment.settled delivered to the endpoint within 30 minutes?"
 TEST_ASSUMPTION="The sandbox delivers payment.settled to the registered endpoint within 30 minutes of the event."
 TEST_SPEC_REF="payments spec, section Webhook delivery"
 TEST_FALLBACK="Poll GET /api/v1/webhook-events every minute for events the endpoint missed."
-TEST_DOCS="https://docs.payments.example/api/webhooks (checked 2026-12-16)"
+TEST_DOCS="https://docs.payments.example/api/webhooks (checked 2026-12-10)"
 TEST_MINUTES=35
 TEST_ROWS=(
   "2.1|trigger|Test event sent for the payment from row 1.1: event id and status|1.1"

@@ -76,7 +76,7 @@ gt_practice_outcome() {
 gt_session_from() {
   [ -n "${GT_CALL_SESSION_JQ:-}" ] || return 0
   GT_PAGE_SESSION=$(printf '%s\n' "$1" | jq -r "($GT_CALL_SESSION_JQ) | strings" 2>/dev/null | head -n 1)
-  [[ ${#GT_PAGE_SESSION} -le 4096 && $GT_PAGE_SESSION != *[[:space:][:cntrl:]]* ]] || GT_PAGE_SESSION=""
+  [[ ${#GT_PAGE_SESSION} -le 4096 && $GT_PAGE_SESSION != *[[:cntrl:]]* ]] || GT_PAGE_SESSION=""
 }
 
 gt_practice_call() {

@@ -51,6 +51,7 @@ dl dd { margin: 0 0 .6rem; }
 (function () {
   "use strict";
   var cfg = window.gtConfig, steps = [], at = 0, answers = {}, over = false, part = null;
+  var STOPPED = "The answers could not be sent: the terminal has stopped this page (its time ran out, or Ctrl-C was pressed). Go back to the terminal.";
   var byId = function (id) { return document.getElementById(id); };
   cfg.do.forEach(function (text) { steps.push({ kind: "do", text: text }); });
   cfg.ask.forEach(function (a) { steps.push({ kind: "ask", row: a.row, question: a.question, choices: a.choices }); });
@@ -58,7 +59,10 @@ dl dd { margin: 0 0 .6rem; }
 
   function post(path, body, keep) {
     body.token = cfg.token;
-    return fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive: !!keep, cache: "no-store" });
+    return fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive: !!keep, cache: "no-store" }).then(function (r) {
+      if (r.status === 409) finish("This page was opened again in another tab or window, so this one can no longer send. Use the newest one, or reload this one to use it here.");
+      return r;
+    });
   }
   function tell(kind, extra, keep) {
     var body = extra || {};
@@ -125,16 +129,18 @@ dl dd { margin: 0 0 .6rem; }
       if (r.ok) return finish("Saved. Go back to the terminal. You can close this page.");
       return r.json().catch(function () { return {}; }).then(function (data) {
         b.disabled = false;
-        if (r.status === 422 && data.secret && data.secret.length) {
-          steps.forEach(function (s, i) { if (s.row === data.secret[0]) at = i; });
+        var rows = r.status === 422 ? data.secret || data.choice || [] : [];
+        if (r.status === 409) return;
+        if (rows.length) {
+          steps.forEach(function (s, i) { if (s.row === rows[0]) at = i; });
           render(true);
-          return problem("That looks like a key or a secret, so it was not kept. Type the answer again without it.");
+          return problem(data.secret ? "That looks like a key or a secret, so it was not kept. Type the answer again without it." : "Choose one of the answers shown.");
         }
-        problem("The answers could not be sent: the terminal has stopped this page (its time ran out, or Ctrl-C was pressed). Go back to the terminal.");
+        problem(r.status === 410 ? STOPPED : "The answers were refused. Reload this page, then send them again.");
       });
     }).catch(function () {
       b.disabled = false;
-      problem("The answers could not be sent: the terminal has stopped this page (its time ran out, or Ctrl-C was pressed). Go back to the terminal.");
+      problem(STOPPED);
     });
   }
   function render(focus) {
@@ -200,13 +206,15 @@ dl dd { margin: 0 0 .6rem; }
       byId("load-problem").hidden = false;
       tell("failed", { reason: why });
     },
-    loadScript: function (src) {
-      return new Promise(function (resolve) {
-        var tag = make("script", "", { src: src, async: "" });
-        tag.onload = resolve;
-        tag.onerror = function () { api.failed("its script did not load from " + new URL(src).host); };
-        document.head.appendChild(tag);
-      });
+    reported: function (what) { tell("reported", { what: String(what || "") }); },
+    left: function (to) { tell("left", { to: String(to || "") }, true); },
+    loadScript: function (src, then) {
+      var tag = make("script", "", { src: src, async: "" });
+      tag.onload = function () {
+        try { if (then) then(); } catch (e) { api.failed("the page file stopped: " + e.message); }
+      };
+      tag.onerror = function () { api.failed("its script did not load from " + new URL(src).host); };
+      document.head.appendChild(tag);
     }
   };
   window.gtPage = {
@@ -224,7 +232,10 @@ dl dd { margin: 0 0 .6rem; }
   byId("practice").hidden = !cfg.practice;
   byId("step").addEventListener("submit", function (e) { e.preventDefault(); if (!over) next(); });
   window.addEventListener("pagehide", function () { if (!over) tell("closed", null, true); });
-  window.addEventListener("pageshow", function (e) { if (e.persisted && !over) tell("opened"); });
+  if (window.navigation) window.navigation.addEventListener("navigate", function (e) {
+    var to = new URL(e.destination.url);
+    if (!over && !e.destination.sameDocument && e.navigationType !== "reload" && to.origin !== location.origin) api.left(to.origin + to.pathname);
+  });
   window.addEventListener("load", function () { if (!part) api.failed("the page file did not call gtPage.component"); });
   render(false);
   clock();

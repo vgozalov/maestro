@@ -112,7 +112,9 @@ test_page_steps_are_documented() {
   skill=$(cat "$SKILL_DIR/SKILL.md")
   body=$(cat "$SKILL_DIR/references/writing-tests.md")
   run=$(cat "$SKILL_DIR/references/running.md")
-  assert_contains "$skill" "embedded component or hosted widget" "trigger phrase"
+  assert_contains "$skill" "embedded component (an onboarding form, a payment element) in a local page" "trigger phrase"
+  assert_not_contains "$skill" "hosted widget" "a page step does not promise hosted flows that leave the page"
+  assert_contains "$skill" "ends a page step: test it with a terminal step" "where a redirect flow goes"
   assert_contains "$skill" "templates/page.html" "template page"
   [ -f "$SKILL_DIR/templates/page.html" ] || fail "templates/page.html missing"
   assert_contains "$body" "## Page steps" "authoring section"
@@ -125,4 +127,8 @@ test_page_steps_are_documented() {
   assert_contains "$run" "### When a test opens a page" "what the person sees"
   assert_contains "$run" "If no page opened" "what to do when no page opened"
   assert_contains "$run" "GT_PAGE_SECONDS" "agent knobs"
+  assert_contains "$body" "The runner needs \`python3\` only" "the runner's python3 dependency for page steps"
+  assert_not_contains "$body" "gains no new dependency" "no claim that python3 is already needed"
+  assert_not_contains "$body" "one-time token" "the token is per page load"
+  assert_contains "$body" "stop a script from navigating the page or opening a window" "what the practice policy does not stop"
 }

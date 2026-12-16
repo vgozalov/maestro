@@ -6,7 +6,7 @@ TEST_TITLE="Is a declined test payment method refused with a refusal code?"
 TEST_ASSUMPTION="A payment made with the decline test method is refused with HTTP 402 and error code payment_refused, and the attempt shows in the dashboard."
 TEST_SPEC_REF="payments spec, section Payment refusals"
 TEST_FALLBACK="Treat any payment whose status is failed as refused, whatever the HTTP status, and read the reason from the payment."
-TEST_DOCS="https://docs.payments.example/api/payments (checked 2026-12-16)"
+TEST_DOCS="https://docs.payments.example/api/payments (checked 2026-12-10)"
 TEST_MINUTES=5
 TEST_ROWS=(
   "1.1|payment_ok|Payment with the success test method: status and id|"

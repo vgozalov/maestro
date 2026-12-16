@@ -4,17 +4,29 @@
   practice banner, the do: lines and the questions one at a time, and sends the answers.
 
   gtPage.component({ practice, real }) runs one of the two:
-    practice(gt)  a stand-in that looks like the component and contacts nothing (practice mode
-                  blocks every outside address, so a real script would fail here anyway)
+    practice(gt)  a stand-in that looks like the component. It must not navigate the page or open
+                  a window: practice blocks loading and fetching from outside addresses only
     real(gt)      loads the service's own script and mounts its component
-  gt.mount         the element to mount the component in
-  gt.values        publishable (with "key: publishable") and session (from gt_call --session)
-  gt.loadScript(u) loads the service's script; if it fails, the page says what to do next
-  gt.loaded()      call when the component says it is ready
-  gt.failed(why)   call when the component reports an error: the rows become inconclusive
+  gt.mount                the element to mount the component in
+  gt.values               publishable (with "key: publishable") and session (from gt_call --session)
+  gt.loadScript(url, fn)  loads the service's script, then runs fn; if either fails, the page says
+                          what to do next and the rows become inconclusive
+  gt.loaded()             call when the component says it is ready
+  gt.failed(why)          only for a load failure: the component could not load or mount
+  gt.reported(what)       an error the component reports while working (a declined card, a wrong
+                          code): kept in the rows' detail as what was seen, not a load failure
+  gt.left(address)        call if the component says it is about to send this page elsewhere
 
   Copy the script address, the init call and the event names from the service's current
   documentation, and cite that page in TEST_DOCS.
+
+  Ready-made questions for what happened around the page, one row each (never one question for
+  two of them). A redirect ends the page step: "left:" names the row that then says the page
+  left, with the address if the browser gives it, and the step's other rows are inconclusive.
+    "ask: N.N|Did a separate window or tab open, asking you to sign in or enter a code?|yes|no"
+    "ask: N.N|Did a box open over this page?|yes|no"
+    "ask: N.N|Did this page itself go to another address (look at the address bar)?|yes|no"
+    "left: N.N"
 -->
 <script>
 gtPage.component({
@@ -25,10 +37,10 @@ gtPage.component({
     gt.loaded();
   },
   real: function (gt) {
-    gt.loadScript("https://js.service.example/v1/widget.js").then(function () {
+    gt.loadScript("https://js.service.example/v1/widget.js", function () {
       var widget = window.ServiceWidget.create({ publishableKey: gt.values.publishable, session: gt.values.session });
       widget.on("ready", gt.loaded);
-      widget.on("error", function (event) { gt.failed("the widget reported " + event.code); });
+      widget.on("error", function (event) { gt.reported("the widget reported " + event.code); });
       widget.mount(gt.mount);
     });
   }

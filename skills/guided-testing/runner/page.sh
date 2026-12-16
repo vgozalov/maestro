@@ -11,7 +11,7 @@ GT_PAGE_SESSION="" GT_PAGE_SESSION_JQ="" GT_PAGE_SESSION_NOTE="" GT_CALL_SESSION
 # gt_page_decl TEST STEP: reads PAGE_<STEP> into GT_PD_* and prints one problem per line.
 gt_page_decl() {
   local step=$2 decl=() line name value rows row seen=" " q
-  GT_PD_FILE="" GT_PD_MINUTES="" GT_PD_KEY="" GT_PD_DO=() GT_PD_ASK=()
+  GT_PD_FILE="" GT_PD_MINUTES="" GT_PD_KEY="" GT_PD_LEFT="" GT_PD_DO=() GT_PD_ASK=()
   case $step in "" | *[!A-Za-z0-9_]*) echo "step_$step: a page step's name has only letters, digits and _"; return ;; esac
   eval 'decl=(${PAGE_'"$step"'[@]+"${PAGE_'"$step"'[@]}"})'
   [ ${#decl[@]} -gt 0 ] || { echo "step_$step calls gt_page, but PAGE_$step is not declared"; return; }
@@ -49,16 +49,19 @@ gt_page_decl() {
         [ "$value" != "$row" ] && [ -n "$(gt_trim "$q")" ] || echo "PAGE_$step: ask $row has no question (ask: ROW|QUESTION[|CHOICE...])"
         case "|${value#*|}|" in *"||"* | *"|cannot tell|"*) echo "PAGE_$step: ask $row has an empty choice or its own cannot tell (the page adds cannot tell)" ;; esac
         ;;
-      *) echo "PAGE_$step: \"$line\" is not page:, minutes:, key:, do: or ask:" ;;
+      left) GT_PD_LEFT=$value ;;
+      *) echo "PAGE_$step: \"$line\" is not page:, minutes:, key:, do:, ask: or left:" ;;
     esac
   done
+  case $seen in *" $GT_PD_LEFT "*) ;; *) [ -z "$GT_PD_LEFT" ] || echo "PAGE_$step: left: $GT_PD_LEFT is not one of this page's ask: rows" ;; esac
   [ -n "$GT_PD_FILE" ] || echo "PAGE_$step has no page: line (the component's file in pages/)"
   [ -n "$GT_PD_MINUTES" ] || echo "PAGE_$step has no minutes: line, and a page needs a time limit"
   [ ${#GT_PD_DO[@]} -gt 0 ] || echo "PAGE_$step has no do: line (what the person does in the page)"
   [ ${#GT_PD_ASK[@]} -gt 0 ] || echo "PAGE_$step has no ask: line (which question fills which row)"
 }
 
-# In gt_scan_test: the page steps of test $1 (where $2), and PAGE_ arrays no step uses.
+# In gt_scan_test: the page steps of test $1 (where $2), and PAGE_ arrays no step uses; for gt check,
+# the secret patterns the page server cannot use (python3 runs only then, and in the step itself).
 gt_page_scan() {
   local step v pages=""
   while read -r step; do
@@ -70,8 +73,12 @@ gt_page_scan() {
   for v in $(compgen -A variable PAGE_); do
     case $pages in *" ${v#PAGE_} "*) ;; *) echo "$2: $v is declared, but no step_${v#PAGE_} of this test calls gt_page" ;; esac
   done
-  [ -z "$pages" ] || command -v python3 >/dev/null 2>&1 ||
+  [ -n "$pages" ] && [ -n "${GT_CHECKING:-}" ] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    gt_patterns | python3 -I "$GT_DIR/page-server.py" --patterns | while IFS= read -r v; do printf '%s: %s\n' "$2" "$v"; done
+  else
     echo "$2: its page steps need python3, which is not installed here" >> "$GT_WARNINGS"
+  fi
 }
 
 # Prints why KEY may not go to the page, or nothing.
@@ -152,30 +159,36 @@ gt_page_all() {
   for a in "${GT_PD_ASK[@]}"; do gt_record "${a%%|*}" inconclusive "$1" "$2"; done
 }
 
-# gt_page_row ROW STATE COMPONENT REASON VALUE
+# gt_page_row ROW STATE COMPONENT REASON VALUE REPORTED LEFT_TO
 gt_page_row() {
-  local seen="no answer on the page" note=""
+  local seen="no answer on the page" note="" said=${6:+; the component reported: $6} to=${7:-another address}
   [ -z "$5" ] || seen="answer on the page: $5"
   [ "$3" != failed ] || note="; the component did not load: $4"
   case $2 in
-    closed) gt_record "$1" inconclusive "the page was closed before the answers were sent" "$seen$note"; return ;;
-    limit) gt_record "$1" inconclusive "the page's $GT_PD_MINUTES-minute limit passed before the answers were sent" "$seen$note"; return ;;
+    closed) gt_record "$1" inconclusive "the page was closed before the answers were sent" "$seen$note$said"; return ;;
+    limit) gt_record "$1" inconclusive "the page's $GT_PD_MINUTES-minute limit passed before the answers were sent" "$seen$note$said"; return ;;
+    left)
+      if [ "$1" = "$GT_PD_LEFT" ]; then gt_record "$1" observed "yes, the page went to $to" "the page left before the answers were sent$note$said"
+      elif [ -n "$GT_PD_LEFT" ]; then gt_record "$1" inconclusive "the page went to another address before the answers were sent" "$seen$note$said"
+      else gt_record "$1" inconclusive "the page went to $to before the answers were sent" "$seen$note$said"; fi
+      return ;;
   esac
-  [ "$3" != unknown ] || [ "$GT_PRACTICE" = 1 ] || note="the page did not report that the component loaded"
+  [ "$3" != unknown ] || [ "$GT_PRACTICE" = 1 ] || note="; the page did not report that the component loaded"
   if [ "$3" = failed ]; then
-    gt_record "$1" inconclusive "the component did not load: $4" "$seen, so this does not answer the question"
+    gt_record "$1" inconclusive "the component did not load: $4" "$seen, so this does not answer the question$said"
   elif [ "$(gt_lower "$5")" = "cannot tell" ]; then
-    gt_record "$1" inconclusive "cannot tell" "the person could not tell"
+    gt_record "$1" inconclusive "cannot tell" "the person could not tell$said"
   elif [ -z "$5" ]; then
-    gt_record "$1" inconclusive "no answer" "the question was left empty on the page"
+    gt_record "$1" inconclusive "no answer" "the question was left empty on the page$said"
   else
-    gt_record "$1" observed "$5" "$note"
+    note=$note$said
+    gt_record "$1" observed "$5" "${note#; }"
   fi
 }
 
 # gt_page: the running step's page, declared in PAGE_<step>. It counts as the step's question.
 gt_page() {
-  local p a i=0 url="" line kind x y z state="" comp=unknown reason="" secs rows=() vals=()
+  local p a i=0 url="" line kind x y z state="" comp=unknown reason="" said="" to="" secs rows=() vals=()
   [ -n "${GT_STEP:-}" ] || gt_author_error "gt_page runs only inside a step"
   [ $# -eq 0 ] || gt_author_error "gt_page takes no arguments: it shows PAGE_$GT_STEP"
   p=$(gt_page_decl "$GT_TEST" "$GT_STEP")
@@ -214,7 +227,7 @@ gt_page() {
     gt_page_end
     gt_stop 3 "The page did not start${line:+ ($line)}. Nothing from this step was recorded. Run gt $GT_TEST again."
   fi
-  [ "$GT_PRACTICE" = 0 ] || gt_say "PRACTICE PAGE: a stand-in takes the place of the component, and the page contacts nothing outside this computer."
+  [ "$GT_PRACTICE" = 0 ] || gt_say "PRACTICE PAGE: a stand-in takes the place of the component, and the page loads nothing from outside this computer."
   if gt_page_open "$url"; then
     gt_ok "A page has opened in your browser. Do what it says there, one step at a time, then press Send answers."
   else
@@ -222,20 +235,24 @@ gt_page() {
   fi
   gt_say "If no page opened, copy this address into Safari, Chrome or Firefox: $url"
   gt_say "The page stops at $(gt_dclock $(($(gt_now) + secs))). Ctrl-C here stops it, and nothing from this step is saved."
+  gt_say "The address opens the page once. If it says it is already open in another tab or browser and you did not open it there, press Ctrl-C: someone else may have opened it first."
   wait "$GT_PAGE_PID"
   GT_PAGE_PID=""
   while IFS=$GT_TAB read -r kind x y z; do
     case $kind in
       state) state=$x ;;
       component) comp=$x reason=$y ;;
+      reported) said="${said:+$said; }$x" ;;
+      left) to=$x ;;
       answer) rows+=("$x") vals+=("$y${z:+ $z}") ;;
     esac
   done < "$GT_PAGE_OUT"
   gt_page_end
-  case $state in finished | closed | limit) ;; *) gt_stop 3 "The page stopped before it could save anything. Nothing from this step was recorded. Run gt $GT_TEST again." ;; esac
+  case $state in finished | closed | left | limit) ;; *) gt_stop 3 "The page stopped before it could save anything. Nothing from this step was recorded. Run gt $GT_TEST again." ;; esac
   case $state in
     finished) gt_ok "The answers from the page are saved." ;;
     closed) gt_warn "The page was closed before the answers were sent: its rows are saved as inconclusive." ;;
+    left) gt_warn "The page went to another address before the answers were sent${to:+ ($to)}: its rows say so." ;;
     limit) gt_warn "The page's time ran out before the answers were sent: its rows are saved as inconclusive." ;;
   esac
   for a in "${GT_PD_ASK[@]}"; do
@@ -244,6 +261,6 @@ gt_page() {
       [ "${rows[$i]}" != "${a%%|*}" ] || x=${vals[$i]}
       i=$((i + 1))
     done
-    gt_page_row "${a%%|*}" "$state" "$comp" "$reason" "$x"
+    gt_page_row "${a%%|*}" "$state" "$comp" "$reason" "$x" "$said" "$to"
   done
 }
