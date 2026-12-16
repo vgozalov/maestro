@@ -1034,13 +1034,16 @@ EOF
   assert_contains "$out" "service.sh: tracing (set -x or set -v)" "service message"
 }
 
+# The bash runner and the page server (page-server.py and page.html) are counted apart.
 test_runner_stays_small() {
   local n
-  n=$(cat "$SKILL_DIR"/runner/* | wc -l | tr -d ' ')
-  [ "$n" -le 1300 ] || fail "runner is $n lines (cap 1300)"
+  n=$(cat "$SKILL_DIR"/runner/*.sh | wc -l | tr -d ' ')
+  [ "$n" -le 1600 ] || fail "the bash runner is $n lines (cap 1600)"
+  n=$(cat "$SKILL_DIR"/runner/page-server.py "$SKILL_DIR"/runner/page.html | wc -l | tr -d ' ')
+  [ "$n" -le 520 ] || fail "the page server is $n lines (cap 520)"
 }
 
 test_runner_and_templates_pass_shellcheck() {
   command -v shellcheck >/dev/null 2>&1 || return 0
-  shellcheck -x "$SKILL_DIR"/runner/* "$SKILL_DIR"/templates/*
+  shellcheck -x "$SKILL_DIR"/runner/*.sh "$SKILL_DIR"/templates/*.sh
 }

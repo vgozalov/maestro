@@ -44,9 +44,10 @@ gt_cq() {
   printf '%s' "${s//$'\t'/\\t}"
 }
 
-# gt_transport METHOD URL FORM BODY IDEMKEY REPLYFILE: prints the HTTP status (000: no answer)
-# and returns curl's exit status.
-# curl writes into a private file that is read into memory, redacted into REPLYFILE and removed.
+# gt_transport METHOD URL FORM BODY IDEMKEY REPLYFILE: prints the HTTP status (000: no answer),
+# then on a 2xx under gt_call --session the session value on a second line, and returns curl's
+# exit status. curl writes into a private file that is read into memory, redacted into REPLYFILE
+# and removed; the session value leaves only through this output, which gt_call holds in memory.
 gt_transport() {
   { set +x; } 2>/dev/null
   local raw="$6.raw" auth type=${GT_CONTENT_TYPE:-application/json} code body rc=0
@@ -64,16 +65,24 @@ gt_transport() {
   } | curl -q -sS -g --proto =https --connect-timeout 20 --max-time 90 -K - -X "$1" -o "$raw" -w '%{http_code}' "$2") || rc=$?
   body=$(< "$raw")
   rm -f "$raw"
-  printf '%s\n' "${body//"$GT_CREDENTIAL"/REDACTED}" | gt_redact > "$6"
+  body=${body//"$GT_CREDENTIAL"/REDACTED}
+  case $code in 2[0-9][0-9]) gt_session_from "$body" ;; esac
+  printf '%s\n' "$body" | gt_redact > "$6"
   printf '%s' "${code:-000}"
+  [ -z "$GT_PAGE_SESSION" ] || printf '\n%s' "$GT_PAGE_SESSION"
   return "$rc"
 }
 
-# Filter: the exact credential becomes REDACTED; the identity when none is loaded.
+# Filter: the exact credential and page session become REDACTED; the identity when neither is loaded.
 gt_redact_credential() {
   { set +x; } 2>/dev/null
-  local line c=${GT_CREDENTIAL:-}
-  if [ -z "$c" ]; then cat; return; fi
-  while IFS= read -r line; do printf '%s\n' "${line//"$c"/REDACTED}"; done
-  [ -z "$line" ] || printf '%s' "${line//"$c"/REDACTED}"
+  local line c=${GT_CREDENTIAL:-} s=${GT_PAGE_SESSION:-}
+  if [ -z "$c$s" ]; then cat; return; fi
+  while IFS= read -r line; do gt_redact_line; printf '%s\n' "$line"; done
+  [ -z "$line" ] || { gt_redact_line; printf '%s' "$line"; }
+}
+
+gt_redact_line() {
+  [ -z "$c" ] || line=${line//"$c"/REDACTED}
+  [ -z "$s" ] || line=${line//"$s"/REDACTED}
 }

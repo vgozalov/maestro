@@ -11,6 +11,8 @@ In the project folder (the `guided-tests` folder, below `<folder>`):
   from `templates/service.sh`; every value has a comment.
 - `<folder>/tests/NN-slug.sh`: one test per file, `NN` from 01 to 99, run as `gt N`. Start from
   `templates/test.sh`.
+- `<folder>/pages/NAME.html`: only for a page step, the service's embedded component. Start from
+  `templates/page.html` (see "Page steps").
 
 The runner files in `<folder>` are replaced every time `install-runner.sh` runs. Do not edit them.
 If the runner lacks something, say so in your report; do not patch the copy.
@@ -72,6 +74,7 @@ practice_reply() { case $1 in create-payment) gt_reply 201 '{"id":"pay_ex_1","st
   about a step that sends a POST without `--idem`.
 - `check` does not run the steps, so only a practice walk catches wait errors: a `gt_limit` after
   the question, a wrong `EVERY` or `LIMIT`, an empty `AT_LIMIT`. Walk every wait path in practice.
+- For page steps `check` also rejects what "Page steps" lists.
 
 ## Rows, steps and dependencies
 
@@ -212,6 +215,149 @@ awaited; `AT_LIMIT` is the answer to record when the limit passes.
   (a new call, a new event) gives a fresh start. Without `--since` the limit starts at the step's
   own first check, so a redo of its rows starts it again.
 
+## Page steps: embedded components and hosted widgets
+
+Some answers show only inside a service's own UI component: a hosted onboarding form, a payment
+element, a widget. A terminal cannot show that. A page step opens a small local page in the
+person's browser that holds the component, says what to do in it, asks what they saw, and saves
+the answers as the step's rows, the same as terminal answers.
+
+```bash
+TEST_ROWS=(
+  "3.1|card_form|Card form session for a 10.00 payment: HTTP status and id|"
+  "3.2|card_form|Did the card form show inside the page?|3.1"
+  "3.3|card_form|What did the form say after Pay with the decline test card?|3.1"
+)
+PAGE_card_form=(
+  "page: card-form.html"
+  "minutes: 15"
+  "key: publishable"
+  "do: In the card form below, type the decline test card 4000 0000 0000 0002, then press Pay 10.00."
+  "ask: 3.2|Did the card form show inside this page?|yes|no"
+  "ask: 3.3|What did the form say after you pressed Pay?"
+)
+step_card_form() {
+  gt_call --idem form-session --session .client_secret form-session POST /api/v1/form-sessions '{"amount_cents":1000}'
+  gt_record_reply 3.1
+  gt_page
+}
+```
+
+`PAGE_<step>` declares the page of `step_<step>`, one line each:
+
+- `page: NAME.html`: the component's file in `<folder>/pages/`, lowercase letters, digits and
+  dashes. Copy `templates/page.html`.
+- `minutes: N`: how long the page stays open, 1 to 240. Required: a page with no time limit is
+  how a test never finishes.
+- `do: TEXT`: what the person does in the component, one action per line, shown one at a time.
+- `ask: ROW|QUESTION|CHOICE|CHOICE...`: the question that fills `ROW`, one per row. With choices
+  the page shows them as options and adds `cannot tell` itself; with none it shows a text box and
+  a Cannot tell button. A question cannot contain `|`.
+- `key: publishable`: optional. Before the page opens, the person pastes the service's
+  publishable key at a hidden prompt (see Secrets below).
+
+`gt_page` takes no arguments and shows the running step's `PAGE_` array. It counts as the step's
+question, so a `gt_limit` goes before it. The terminal says that a page has opened, prints its
+address in case it did not, and waits until the page is sent, its minutes pass, or Ctrl-C.
+
+How the rows are saved. Each goes through `gt_record`, so every rule above applies: lateness
+under `gt_limit`, redo and dependent rows, stale copies, `PARTIAL`.
+
+| What happened | Row |
+| --- | --- |
+| The person sent the answers | `observed`, the answer |
+| The answer was `cannot tell`, or empty | `inconclusive`, `cannot tell` or `no answer` |
+| The component reported that it did not load (its script failed, or `gt.failed`) | `inconclusive`, `the component did not load: ...`, the answer given in the detail |
+| The page was closed and not opened again within 30 seconds | `inconclusive`, `the page was closed before the answers were sent`, the last answer on the page in the detail |
+| The page's minutes passed | `inconclusive`, `the page's 15-minute limit passed before the answers were sent`, likewise |
+| No session value, or no publishable key accepted | `inconclusive`, and no page opens |
+| Ctrl-C, or the page did not start | nothing from the step is saved; `gt N` runs it again |
+
+A page that closed, ran out of time or could not load its component never reads as a "no".
+
+### The component file
+
+`templates/page.html` is a fragment: the runner's page around it shows the practice banner,
+the `do:` lines and the questions, and sends the answers. The fragment registers two parts:
+
+```html
+<script>
+gtPage.component({
+  practice: function (gt) { /* a stand-in that looks like the component */ gt.loaded(); },
+  real: function (gt) {
+    gt.loadScript("https://js.service.example/v1/widget.js").then(function () {
+      var widget = window.ServiceWidget.create({ publishableKey: gt.values.publishable, session: gt.values.session });
+      widget.on("ready", gt.loaded);
+      widget.on("error", function (e) { gt.failed("the widget reported " + e.code); });
+      widget.mount(gt.mount);
+    });
+  }
+});
+</script>
+```
+
+`gt.mount` is the element to mount in; `gt.values` holds `publishable` and `session`;
+`gt.loadScript` loads the service's script and, if it fails, tells the person what to do next
+and marks the component as not loaded; `gt.loaded()` and `gt.failed(why)` report the
+component's own events. Copy the script address, the call that mounts the component and its
+event names from the service's current documentation.
+
+### Check the service's page requirements first
+
+An embedding page can fail for reasons that have nothing to do with the question. Before you
+write a page step, find in the service's current documentation, and cite in `TEST_DOCS`:
+
+- the script address and version, and how the component is created and mounted;
+- which origins may embed it, and whether its test mode accepts a page served from
+  `http://127.0.0.1` with no registration (if it does not, say so and do not write the page
+  step: the run would show a refusal, not the behavior);
+- what the embedding page must send or allow: headers, policies, popups, sign-in windows;
+- how the session value is created, what it is called in the reply, and how long it lasts.
+
+The page itself hides nothing: in a real run its server sends no `Content-Security-Policy`, no
+`Cross-Origin-Opener-Policy` and no `X-Frame-Options`, so the service's scripts, frames, popups
+and sign-in windows behave as they would in the product. A page that blocked a popup would give
+a false "no popup". Its `Referrer-Policy` is `strict-origin-when-cross-origin`, the browsers'
+default, so the random part of the page's address never leaves in a referrer.
+
+### Secrets
+
+- The credential never reaches the page. The page's server gets no credential in its arguments,
+  its environment, its files or its settings. It reads its settings, including the two values
+  below, on its standard input.
+- `gt_call --session JQ ...` takes a short-lived session value (the client secret the service
+  returns for its component) from a 2xx reply, at the jq path `JQ`. It is kept in memory only,
+  and becomes `REDACTED` in the saved reply, the call log, every row and the terminal. Make the
+  session call in the page step itself: the value lasts only for this run of the step. When the
+  call gives no value, the page's rows are saved `inconclusive` with what the call gave.
+- `key: publishable` asks for the key meant to be public, at a hidden prompt, every time the page
+  opens. It needs, in `service.sh`, `GT_PUBLIC_KEY_LABEL`, `GT_PUBLIC_KEY_TEST_PATTERNS` and
+  `GT_PUBLIC_KEY_LIVE_PATTERNS` (`GT_PUBLIC_KEY_HELP` optional). A value that matches a live
+  pattern, the credential or a secret pattern is refused, three times at most. Never use it for
+  a secret key.
+- What the page sends back is checked against `GT_SECRET_PATTERNS` and the session value: an
+  answer that matches is refused on the page and asked again, and a draft is redacted.
+
+### The server, and practice
+
+The server is `runner/page-server.py`, run with `python3`, standard library only: the repo's
+other scripts already need `python3`, and the runner gains no new dependency. It listens on
+`127.0.0.1` at a free port and a random address, serves only that page, accepts an answer only
+with the one-time token of the page it last served, and refuses any request whose `Host` or
+`Origin` is not that address. It stops when the answers are saved, when its minutes pass, on
+Ctrl-C, or when the engine goes away, and leaves no process and no file.
+
+In practice mode the same page opens, marked PRACTICE, and the component file's `practice` part
+runs instead of `real`. The server then sends a policy that blocks every address outside
+`127.0.0.1`, so practice contacts nothing. Without a terminal (an agent, a test, CI) no browser
+opens: drive the page over HTTP (`running.md`, "For the agent").
+
+`check` rejects: a step that calls `gt_page` with no `PAGE_` array, a `PAGE_` array no step
+uses, a missing page file, an `ask:` row that is not a row of the step or is declared twice, no
+`minutes:` or one outside 1 to 240, no `do:` or `ask:` line, an unknown line, a choice of its own
+`cannot tell`, and `key: publishable` without its `service.sh` values. It warns when `python3` is
+missing.
+
 ## Verdicts
 
 ```bash
@@ -256,3 +402,6 @@ walk each refusal path and the wait path once. Practice waits run on seconds, no
   of the step counts the 30 minutes from the saved time of row 2.1, before the question;
   `gt_wait 2.2 5 ...` checks every 5 minutes; past the limit it asks for the delivery time with
   `gt_ask_time 2.2 Q`, and its verdict reads `gt_timing 2.2`.
+- `examples/tests/03-card-form.sh` shows a page step: one call for the session (`--session`),
+  then `gt_page` for the fictional card form in `examples/pages/card-form.html`. A popup or a
+  redirect is `does-not-hold`; a page that closed or a form that did not load is inconclusive.

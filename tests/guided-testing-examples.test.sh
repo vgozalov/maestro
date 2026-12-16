@@ -15,6 +15,7 @@ export TZ=America/New_York
 setup_proj() {
   gtt_install proj/gt >/dev/null
   gtt_suite_from "$EXAMPLES"
+  cp -R "$EXAMPLES/pages" "$GTT_DIR/pages"
   gtt_curl_shim forbid
 }
 
@@ -28,7 +29,7 @@ test_examples_pass_check() {
   local out
   setup_proj
   out=$(eng check)
-  assert_contains "$out" "2 test file(s) are valid" "check"
+  assert_contains "$out" "3 test file(s) are valid" "check"
   no_curl
 }
 
@@ -91,6 +92,7 @@ test_webhook_waits_then_holds() {
 test_webhook_limit_records_observation_and_carries_on() {
   local out at
   setup_proj
+  rm "$GTT_DIR/tests/03-card-form.sh"
   printf 'listed\n' | GT_NOW=$T eng 1 >/dev/null
   for at in 0 6 12 18 24; do
     printf 'not yet\n' | GT_NOW=$((T + at)) eng 2 >/dev/null
@@ -181,6 +183,34 @@ test_early_send_is_partial() {
   assert_contains "$(cat "$(state)/results.md")" "2.3 not run" "not run row"
 }
 
+test_card_form_page_practice_holds() {
+  local out
+  setup_proj
+  gtt_page_start GT_NOW=$T -- --practice 3 || fail "no page address: $(cat page-run.out)"
+  gtt_http GET "$GTT_URL" > /dev/null
+  assert_contains "$(cat http.body)" "Example Pay's embedded card form" "the example's component page"
+  assert_contains "$(cat http.body)" '"session": "xpcs_practice0001"' "the practice session value"
+  assert_eq 200 "$(gtt_page_post answers '{"answers":{"3.2":"yes","3.3":"a declined message inside the form","3.4":"no"}}')" "answers"
+  gtt_page_wait || fail "engine: $(cat page-run.out)"
+  out=$(cat page-run.out)
+  assert_contains "$out" "PRACTICE PAGE: a stand-in takes the place of the component" "practice"
+  assert_contains "$out" "Verdict: holds" "verdict"
+  assert_eq "HTTP 201 | fs_ex_1 open" "$(col 3.1 6)" "the session row"
+  assert_not_contains "$(cat "$(state)/calls.log")" xpcs_practice0001 "the session value is redacted from the call log"
+  no_curl
+}
+
+test_card_form_popup_triggers_the_fallback() {
+  local out
+  setup_proj
+  gtt_page_start GT_NOW=$T -- --practice 3 || fail "no page address"
+  gtt_page_post answers '{"answers":{"3.2":"yes","3.3":"a declined message inside the form","3.4":"popup or new tab"}}' > /dev/null
+  gtt_page_wait || fail "engine"
+  out=$(cat page-run.out)
+  assert_contains "$out" "Verdict: does not hold" "verdict"
+  assert_contains "$out" "Fallback TRIGGERED: Send the buyer to the hosted payment page" "fallback"
+}
+
 test_redo_names_webhook_dependent() {
   local out
   setup_proj
@@ -218,6 +248,7 @@ case "$method $url" in
     esac
     ;;
   "POST "*/api/v1/webhook-tests) code=202 body='{"id":"wev_ex_1","status":"queued"}' ;;
+  "POST "*/api/v1/form-sessions) code=201 body='{"id":"fs_ex_1","status":"open","client_secret":"xpcs_exampleSession01"}' ;;
 esac
 printf '%s' "$body" > "$out"
 printf '%s' "$code"
@@ -230,6 +261,7 @@ example_run() {
   local cred=xp_test_exampleKey0123456 st
   gtt_install proj/gt >/dev/null
   gtt_suite_from "$EXAMPLES"
+  cp -R "$EXAMPLES/pages" "$GTT_DIR/pages"
   example_curl_shim
   st=$HOME/.guided-testing/example-pay
   mkdir -p "$st"
@@ -244,6 +276,12 @@ example_run() {
   printf 'not yet\n' | GT_NOW=$((T + 960)) gtt_engine_cred "$cred" 2 > /dev/null || return 1
   printf 'not yet\n' | GT_NOW=$((T + 1380)) gtt_engine_cred "$cred" 2 > /dev/null || return 1
   printf 'not yet\n' | GT_NOW=$((T + 2460)) gtt_engine_cred "$cred" 2 > /dev/null || return 1
+  # 15:21:30: test 3; the person pastes the publishable key, uses the card form and sends the page.
+  printf 'xp_pub_test_example0001\n' > page.in
+  GTT_CRED=$cred gtt_page_start GT_NOW=$((T + 2490)) -- 3 || return 1
+  gtt_page_post event '{"kind":"loaded"}' > /dev/null
+  gtt_page_post answers '{"answers":{"3.2":"yes","3.3":"a declined message inside the form","3.4":"no"}}' > /dev/null
+  gtt_page_wait > /dev/null || return 1
   GT_NOW=$((T + 2520)) gtt_engine_cred "$cred" note "The receiver log has no payment.settled for wev_ex_1 at 15:21 UTC; a test request to the receiver by hand was answered." > /dev/null || return 1
   GT_NOW=$((T + 2580)) gtt_engine_cred "$cred" send > /dev/null || return 1
   EXAMPLE_RESULTS=$st/results.md
@@ -281,7 +319,7 @@ test_examples_use_only_the_fictional_service() {
   done
   prefixes=$(grep -rhoE '(^|[^A-Za-z0-9])xp[a-z]*_[a-z]*_?' "$EXAMPLES" | sed -E 's/^[^x]//' | sort -u)
   for h in $prefixes; do
-    case $h in xp_ | xp_test_ | xp_live_ | xp_prod_ | xpwh_ | xpm_ok | xpm_decline | xpm_) ;; *) fail "name [$h] is outside the fictional vocabulary" ;; esac
+    case $h in xp_ | xp_test_ | xp_live_ | xp_prod_ | xp_pub_ | xpwh_ | xpcs_ | xpcs_practice | xpm_ok | xpm_decline | xpm_) ;; *) fail "name [$h] is outside the fictional vocabulary" ;; esac
   done
   if grep -rniE 'stripe|(^|[^a-z])(sk|pk|rk)_(test|live)|whsec_|acct_' "$EXAMPLES" > leaked.txt; then fail "a real name is in the examples: $(cat leaked.txt)"; fi
 }

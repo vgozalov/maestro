@@ -27,6 +27,14 @@ GT_SUMMARY_JQ='[.id, .status] | map(select(. != null) | tostring) | join(" ")'
 GT_ERROR_JQ='.error.code // empty'
 GT_MESSAGE_JQ='.error.message // empty'
 
+# Only for page steps with "key: publishable": the key the page may use, which is public by design.
+# It is asked at a hidden prompt; a value matching a live pattern, the credential or a secret
+# pattern is refused. Never name a secret key here.
+GT_PUBLIC_KEY_LABEL="the sandbox publishable key (it starts with pub_test_)"
+GT_PUBLIC_KEY_HELP="Dashboard, Developers, API keys, with test mode on"
+GT_PUBLIC_KEY_TEST_PATTERNS="pub_test_*"
+GT_PUBLIC_KEY_LIVE_PATTERNS="pub_live_*"
+
 # Optional: prove the credential reaches the sandbox, not live data (exit non-zero to refuse).
 # Required when a test pattern is "*".
 # service_confirm_sandbox() { :; }

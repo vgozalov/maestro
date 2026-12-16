@@ -1,0 +1,35 @@
+<!-- Example 3's component: Example Pay's embedded card form. The practice part is a stand-in. -->
+<script>
+gtPage.component({
+  practice: function (gt) {
+    var form = document.createElement("form"), label = document.createElement("label");
+    var input = document.createElement("input"), pay = document.createElement("button");
+    var result = document.createElement("p");
+    label.textContent = "Card number (stand-in)";
+    label.style.display = "block";
+    input.autocomplete = "off";
+    input.inputMode = "numeric";
+    input.style.cssText = "display:block;width:100%;font:inherit;min-height:44px";
+    label.appendChild(input);
+    pay.type = "submit";
+    pay.textContent = "Pay 10.00";
+    pay.className = "second";
+    result.setAttribute("role", "status");
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      var declined = input.value.replace(/\D/g, "") === "4000000000000002";
+      result.textContent = declined ? "Declined: this card was declined." : "Paid.";
+    });
+    form.append(label, pay, result);
+    gt.mount.appendChild(form);
+    gt.loaded();
+  },
+  real: function (gt) {
+    gt.loadScript("https://js.payments.example/v1/card-form.js").then(function () {
+      var form = window.XpCardForm.mount(gt.mount, { publishableKey: gt.values.publishable, session: gt.values.session });
+      form.on("ready", gt.loaded);
+      form.on("error", function (event) { gt.failed("the card form reported " + event.code); });
+    });
+  }
+});
+</script>
