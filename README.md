@@ -47,7 +47,7 @@ Update later with `codex plugin marketplace upgrade`. Use the plugin to give Cod
 npx skills@latest add vgozalov/maestro -a claude-code -a codex
 ```
 
-Swap in any agent the `skills` CLI supports (`cursor`, `opencode`, `windsurf`, `amp`, and more), or omit `-a` to choose interactively. `wrap-up`, `create-sprint` and `parallel-briefs` work on their own. `parallel-plans` and `parallel-build` work as a pair and hand off only to skills in this repo (`using-git-worktrees`, `requesting-code-review`, `finishing-a-development-branch`, `executing-plans`, and through them `test-driven-development`, `systematic-debugging` and `verification-before-completion`), so install them together. `chief` uses all of them plus `model-routing`.
+Swap in any agent the `skills` CLI supports (`cursor`, `opencode`, `windsurf`, `amp`, and more), or omit `-a` to choose interactively. `wrap-up`, `create-sprint`, `parallel-briefs` and `guided-testing` work on their own. `parallel-plans` and `parallel-build` work as a pair and hand off only to skills in this repo (`using-git-worktrees`, `requesting-code-review`, `finishing-a-development-branch`, `executing-plans`, and through them `test-driven-development`, `systematic-debugging` and `verification-before-completion`), so install them together. `chief` uses all of them plus `model-routing`.
 
 ### A whole repo from a manifest
 
@@ -85,9 +85,10 @@ plausibly does, load it and follow it.
 - memory: context/memory
 - learnings: context/learnings.md
 - sprints: sprints
+- guided-tests: guided-tests
 ```
 
-Adjust the paths to your repo. `wrap-up` and `create-sprint` read them, and ask once when a key is missing.
+Adjust the paths to your repo. `wrap-up`, `create-sprint` and `guided-testing` read them, and ask once when a key is missing.
 
 </details>
 
@@ -140,6 +141,7 @@ curl -fsSL https://raw.githubusercontent.com/vgozalov/maestro/main/install.sh | 
 | <img src="./assets/marker-parallel-briefs.svg" width="44" alt=""><br>[**parallel-briefs**](./skills/parallel-briefs/SKILL.md)                                  | Splits work across several agents outside a plan. Each gets a brief: your files, do not touch, read first, and what to do when shared code is missing.                                               |
 | <img src="./assets/marker-wrap-up.svg" width="44" alt=""><br>[**wrap-up**](./skills/wrap-up/SKILL.md)                                                          | Ends a session: feedback, learnings, the day's memory file, a one-line "Last Session" pointer, and the docs commit.                                                                                  |
 | <img src="./assets/marker-create-sprint.svg" width="44" alt=""><br>[**create-sprint**](./skills/create-sprint/SKILL.md)                                        | Turns a written plan into a verification sprint, a `prod.json` acceptance harness, from its bundled example.                                                                                         |
+| [**guided-testing**](./skills/guided-testing/SKILL.md) | Scripted checks against a real service's sandbox that a person runs in their own terminal with their own credentials. The runner makes the calls, asks what only a person can see, waits and resumes, refuses live credentials, and collects every answer into one results file the agent reads to update the spec. |
 
 The build also hands off to these:
 
