@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.3.0 (2026-12-16)
+
+### Guided testing
+
+- New skill `guided-testing`: an agent writes small scripted checks against a real service's sandbox, a person runs them in their own terminal with their own credentials, and every answer ends up in one results file the agent reads to update the spec or plan.
+- The runner makes the calls, shows what to look at, asks what only a person can see, waits with a limit and resumes where it stopped, and refuses live credentials. Practice mode runs the same tests with canned replies and no credential.
+- The runner is copied into the project with `install-runner.sh`, so it keeps working when the plugin updates. It needs bash 3.2 or newer; `start.sh` is sourced in zsh or bash. Re-running the installer updates the runner and leaves the project's own service file and tests alone.
+- The credential is typed at a hidden prompt and never written to a file, the environment, the arguments of a process or the shell history.
+- `results.md` carries every answer with its time, marks late checks, says `PARTIAL` while any row is open, and lists what needs attention.
+- New `guided-tests` key in the `## Skill paths` block (default `guided-tests`); `guided-testing` asks once when it is missing.
+- Tests: `tests/guided-testing*.test.sh`.
+
 ## 1.2.2 (2026-11-18)
 
 ### Chief: resumed runs and steadier gauges
