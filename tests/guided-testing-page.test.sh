@@ -85,6 +85,31 @@ test_page_answers_are_saved_as_rows() {
   assert_clean
 }
 
+test_page_needs_no_hostname_resolution() {
+  local real
+  setup_page
+  real="$PWD/bin/python3.inner"
+  mv bin/python3 bin/python3.inner
+  cat > bin/python3 <<SHIM
+#!/bin/sh
+[ "\$1" != -I ] || shift
+exec "$real" -I -c '
+import runpy, socket, sys, time
+def slow_lookup(*args):
+    time.sleep(3)
+    return "fixture.invalid"
+socket.getfqdn = slow_lookup
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+' "\$@"
+SHIM
+  chmod +x bin/python3
+  gtt_page_start GT_PAGE_SECONDS=2 -- --practice 1 || fail "no page address: $(cat page-run.out)"
+  assert_eq 200 "$(answers '{"1.1":"yes","1.2":"declined"}')" "answers while hostname resolution is slow"
+  gtt_page_wait || fail "engine: $(cat page-run.out)"
+  assert_eq observed "$(col 1.1 5)" "the page was usable before its limit"
+}
+
 test_token_belongs_to_the_last_page_load() {
   local first second
   setup_page
@@ -287,7 +312,7 @@ test_practice_page_is_marked_and_stays_on_this_computer() {
   answers '{"1.1":"yes","1.2":"declined"}' > /dev/null
   gtt_page_wait || fail "engine"
   [ ! -e curl.called ] || fail "practice called curl"
-  if grep -E '^(import|from) ' "$SKILL_DIR/runner/page-server.py" | grep -vE '^import (hmac|json|os|re|secrets|signal|sys|threading|time|warnings)$|^from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer$' > imports.txt; then
+  if grep -E '^(import|from) ' "$SKILL_DIR/runner/page-server.py" | grep -vE '^import (hmac|json|os|re|secrets|signal|sys|threading|time|warnings)$|^from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer$|^from socketserver import TCPServer$' > imports.txt; then
     fail "the page server imports more than it needs to serve: $(cat imports.txt)"
   fi
 }
