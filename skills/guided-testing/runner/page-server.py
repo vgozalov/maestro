@@ -25,6 +25,7 @@ import threading
 import time
 import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 
 MAX_BODY = 16384
 MAX_TEXT = 2000
@@ -334,6 +335,13 @@ def say(*fields):
     sys.stdout.flush()
 
 
+class LocalServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer resolves the hostname here. This numeric loopback address needs no DNS.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address
+
+
 def main():
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -349,7 +357,7 @@ def main():
     parent = os.getppid()
     try:
         page = Page(read_settings(sys.stdin))
-        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(page))
+        server = LocalServer(("127.0.0.1", 0), handler_for(page))
     except (OSError, ValueError, KeyError, IndexError) as problem:
         say("error", one_line(str(problem)) or type(problem).__name__)
         return 1
