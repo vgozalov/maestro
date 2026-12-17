@@ -67,7 +67,7 @@ gt_transport() {
   rm -f "$raw"
   body=${body//"$GT_CREDENTIAL"/REDACTED}
   case $code in 2[0-9][0-9]) gt_session_from "$body" ;; esac
-  printf '%s\n' "$body" | gt_redact > "$6"
+  printf '%s\n' "$body" | gt_redact_reply > "$6"
   printf '%s' "${code:-000}"
   [ -z "$GT_PAGE_SESSION" ] || printf '\n%s' "$GT_PAGE_SESSION"
   return "$rc"

@@ -234,7 +234,7 @@ dl dd { margin: 0 0 .6rem; }
   window.addEventListener("pagehide", function () { if (!over) tell("closed", null, true); });
   if (window.navigation) window.navigation.addEventListener("navigate", function (e) {
     var to = new URL(e.destination.url);
-    if (!over && !e.destination.sameDocument && e.navigationType !== "reload" && to.origin !== location.origin) api.left(to.origin + to.pathname);
+    if (!over && !e.destination.sameDocument && e.navigationType !== "reload" && !e.downloadRequest && to.origin !== location.origin) api.left(to.origin + to.pathname);
   });
   window.addEventListener("load", function () { if (!part) api.failed("the page file did not call gtPage.component"); });
   render(false);

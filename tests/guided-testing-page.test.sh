@@ -597,6 +597,60 @@ test_a_page_that_left_for_another_address_says_where() {
   assert_eq "observed|yes" "$(col 1.1 5)|$(col 1.1 6)" "a page loaded again after leaving carries on"
 }
 
+# fx_left_row: the page test's row 1.2 says whether the page went to another address.
+fx_left_row() { sed -i.bak 's/"ask: 1.2|What did the form say?"/"ask: 1.2|Did the page go to another address?|yes|no"\n  "left: 1.2"/' "$GTT_DIR/tests/01-page.sh"; }
+
+LEFT_TO='{"kind":"left","to":"https://help.example/terms"}'
+PLAIN_CLOSE="inconclusive|the page was closed before the answers were sent"
+
+test_a_left_signal_the_page_did_not_follow_is_forgotten() {
+  local tok
+  setup_page
+  fx_left_row
+  gtt_page_start GT_PAGE_GRACE=1 -- --practice 1 || fail "no page address"
+  tok=$(gtt_page_token)
+  assert_eq 200 "$(gtt_page_post event "$LEFT_TO" "$tok")" "left"
+  sleep 3
+  assert_eq 200 "$(gtt_page_post event '{"kind":"draft","answers":{"1.1":"yes"}}' "$tok")" "draft"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"closed"}' "$tok")" "closed"
+  gtt_page_wait || fail "engine: $(cat page-run.out)"
+  assert_eq "$PLAIN_CLOSE" "$(col 1.2 5)|$(col 1.2 6)" "a navigation that never happened"
+  assert_not_contains "$(saved)" "help.example" "the address is not kept"
+  rm -rf "$(state)"
+  gtt_page_start GT_PAGE_GRACE=1 -- --practice 1 || fail "no page address"
+  tok=$(gtt_page_token)
+  assert_eq 200 "$(gtt_page_post event "$LEFT_TO" "$tok")" "left"
+  sleep 3
+  assert_eq 200 "$(gtt_page_post event '{"kind":"closed"}' "$tok")" "closed long after left"
+  gtt_page_wait || fail "engine: $(cat page-run.out)"
+  assert_eq "$PLAIN_CLOSE" "$(col 1.2 5)|$(col 1.2 6)" "a close long after the left signal"
+}
+
+test_left_then_closed_within_the_limit_is_recorded_and_a_draft_between_clears_it() {
+  local tok
+  setup_page
+  fx_left_row
+  gtt_page_start GT_PAGE_GRACE=1 -- --practice 1 || fail "no page address"
+  tok=$(gtt_page_token)
+  assert_eq 200 "$(gtt_page_post event "$LEFT_TO" "$tok")" "left"
+  sleep 1
+  assert_eq 200 "$(gtt_page_post event '{"kind":"closed"}' "$tok")" "closed"
+  gtt_page_wait || fail "engine: $(cat page-run.out)"
+  assert_eq "observed|yes, the page went to https://help.example/terms" "$(col 1.2 5)|$(col 1.2 6)" "left then closed"
+  rm -rf "$(state)"
+  gtt_page_start GT_PAGE_GRACE=1 -- --practice 1 || fail "no page address"
+  tok=$(gtt_page_token)
+  assert_eq 200 "$(gtt_page_post event "$LEFT_TO" "$tok")" "left"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"draft","answers":{"1.1":"yes"}}' "$tok")" "draft"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"closed"}' "$tok")" "closed"
+  gtt_page_wait || fail "engine: $(cat page-run.out)"
+  assert_eq "$PLAIN_CLOSE" "$(col 1.2 5)|$(col 1.2 6)" "left, a draft, then closed"
+}
+
+test_page_html_never_reports_a_download_as_leaving() {
+  assert_contains "$(cat "$SKILL_DIR/runner/page.html")" "!e.downloadRequest" "a download stays on the page"
+}
+
 test_posix_classes_in_secret_patterns_work_on_the_page() {
   setup_page
   printf "GT_SECRET_PATTERNS+=('xpq_[[:alnum:]]{8,}' 'xpr_[[:digit:][:upper:]]{6,}')\n" >> "$GTT_DIR/service.sh"
@@ -641,6 +695,37 @@ test_component_files_report_errors_through_the_runner() {
 # A session value no secret pattern matches, with characters that break naive quoting.
 ODD_SESSION='fs "odd" \ 100% done'
 odd_json() { local v=${1//\\/\\\\}; printf '%s' "${v//\"/\\\"}"; }
+
+# The reply holds the session value tok/abc def under a JSON escaping other than the plain one.
+session_in_reply_as() {
+  real_suite
+  printf '{"id":"fs_ex_1","status":"open","client_secret":"%s","echo":"%s"}' "$1" "$1" > body.json
+  printf '%s\n' "$PUBLIC" > page.in
+  gtt_page_start GT_NOW=$T GT_PAGE_GRACE=1 -- 3 || fail "no page address: $(cat page-run.out)"
+  gtt_page_token > /dev/null
+  assert_contains "$(cat http.body)" '"session": "tok/abc def"' "the page gets the decoded value"
+  assert_eq 200 "$(gtt_page_post event '{"kind":"closed"}')" "closed"
+  gtt_page_wait || fail "engine: $(cat page-run.out)"
+  assert_contains "$(cat "$(real_state)/calls.log")" '"client_secret":"REDACTED","echo":"REDACTED"' "calls.log"
+  assert_eq '{"id":"fs_ex_1","status":"open","client_secret":"REDACTED","echo":"REDACTED"}' "$(cat "$(real_state)/run/reply.json")" "reply.json"
+  for v in "abc def" 'abc\u0020' 'tok\/' 'tok\u002f'; do
+    assert_not_contains "$(saved)" "$v" "saved files: $v"
+    assert_not_contains "$(cat page-run.out)" "$v" "terminal: $v"
+  done
+}
+
+test_a_slash_escaped_session_value_is_redacted() { session_in_reply_as 'tok\/abc def'; }
+test_a_unicode_escaped_session_value_is_redacted() { session_in_reply_as 'tok\u002fabc\u0020def'; }
+test_a_partly_unicode_escaped_session_value_is_redacted() { session_in_reply_as 'tok/abc\u0020def'; }
+
+test_a_non_json_reply_is_still_redacted_as_before() {
+  local out
+  out=$(bash -c '
+    GT_STATE=$PWD; source "$1/calls.sh"; source "$1/credential.sh"
+    GT_PAGE_SESSION="tok/abc def" GT_CREDENTIAL=xp_test_CRED1
+    printf "%s\n" "failed: tok/abc def, xp_test_CRED1 and a \\ backslash" | gt_redact_reply' _ "$SKILL_DIR/runner")
+  assert_eq 'failed: REDACTED, REDACTED and a \ backslash' "$out" "plain text"
+}
 
 test_an_odd_session_value_is_protected_by_exact_match() {
   local j said reported draft
