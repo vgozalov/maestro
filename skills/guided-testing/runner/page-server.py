@@ -150,7 +150,6 @@ class Page:
         self.head, self.tail = head, part + tail
         self.seconds = int(settings.get("seconds", "900"))
         self.grace = int(settings.get("grace", "30"))
-        self.deadline = time.monotonic() + self.seconds
 
     def secret_in(self, text):
         return any(e in text for e in self.exact) or any(p.search(text) for p in self.patterns)
@@ -365,8 +364,10 @@ def main():
     server.handle_error = lambda *_: None
     page.host = "127.0.0.1:%d" % server.server_address[1]
     page.origin = "http://" + page.host
-    threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True).start()
-    say("url", page.origin + page.base)
+    with page.lock:
+        threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True).start()
+        say("url", page.origin + page.base)
+        page.deadline = time.monotonic() + page.seconds
     state = ""
     while not state:
         time.sleep(0.1)

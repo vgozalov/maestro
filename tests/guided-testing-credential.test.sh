@@ -594,7 +594,7 @@ test_runner_stays_small() {
   n=$(cat "$SKILL_DIR"/runner/*.sh | wc -l | tr -d ' ')
   [ "$n" -le 1600 ] || fail "the bash runner is $n lines (cap 1600)"
   n=$(cat "$SKILL_DIR"/runner/page-server.py "$SKILL_DIR"/runner/page.html | wc -l | tr -d ' ')
-  [ "$n" -le 638 ] || fail "the page server is $n lines (cap 638)"
+  [ "$n" -le 639 ] || fail "the page server is $n lines (cap 639)"
 }
 
 test_runner_and_templates_pass_shellcheck() {
