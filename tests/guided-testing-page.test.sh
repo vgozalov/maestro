@@ -110,6 +110,38 @@ SHIM
   assert_eq observed "$(col 1.1 5)" "the page was usable before its limit"
 }
 
+test_slow_bind_or_activation_preserves_the_page_time_limit() {
+  local real phase GTT_JAR
+  setup_page
+  real="$PWD/bin/python3.inner"
+  mv bin/python3 bin/python3.inner
+  for phase in server_bind server_activate; do
+    GTT_JAR="$phase.cookies"
+    cat > bin/python3 <<SHIM
+#!/bin/sh
+[ "\$1" != -I ] || shift
+exec "$real" -I -c '
+import runpy, socketserver, sys, time
+original = socketserver.TCPServer.$phase
+def slow_start(self):
+    time.sleep(3)
+    return original(self)
+socketserver.TCPServer.$phase = slow_start
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+' "\$@"
+SHIM
+    chmod +x bin/python3
+    gtt_page_start GT_PAGE_SECONDS=2 -- --practice 1 || fail "no page address: $(cat page-run.out)"
+    sleep 1
+    assert_eq 200 "$(answers '{"1.1":"yes","1.2":"declined"}')" "answers a second after slow $phase"
+    gtt_page_wait || fail "engine: $(cat page-run.out)"
+    assert_eq observed "$(col 1.1 5)" "slow $phase did not consume the page time limit"
+    assert_clean
+    rm -rf "$(state)"
+  done
+}
+
 test_token_belongs_to_the_last_page_load() {
   local first second
   setup_page
