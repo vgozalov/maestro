@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 MAX_BODY = 16384
 MAX_TEXT = 2000
 MAX_REPORTS = 5
+LEFT_WITHIN = 2
 COOKIE = "gt_page"
 # Practice only: the stand-in may load and fetch nothing but this server. A real page gets no
 # policy at all, so nothing here can block the service's scripts, frames, popups or sign-in windows.
@@ -127,7 +128,7 @@ class Page:
         self.final = self.over = False
         self.answers = {}
         self.component, self.reported, self.left = ["unknown", ""], [], None
-        self.closed_at = None
+        self.closed_at = self.left_at = None
         self.host = self.origin = ""
         self.ask = []
         for line in settings["ask"]:
@@ -208,7 +209,9 @@ class Page:
         return self.event(data) if event else self.submit(data)
 
     def event(self, data):
-        kind = data.get("kind")
+        kind, now = data.get("kind"), time.monotonic()
+        if kind not in ("left", "closed"):
+            self.left = None
         if kind == "draft":
             self.answers = {r: self.redact(v) for r, v in self.clean_answers(data.get("answers"))[0].items()}
         elif kind == "loaded":
@@ -222,9 +225,11 @@ class Page:
                 self.reported.append(what)
         elif kind == "left":
             to = data.get("to") if isinstance(data.get("to"), str) else ""
-            self.left = self.redact(one_line(re.split(r"[?#]", to)[0]))[:300]
+            self.left, self.left_at = self.redact(one_line(re.split(r"[?#]", to)[0]))[:300], now
         elif kind == "closed":
-            self.closed_at = time.monotonic()
+            self.closed_at = now
+            if self.left is not None and now - self.left_at > LEFT_WITHIN:
+                self.left = None
         else:
             return 400, {"error": "unknown event"}
         return 200, {"ok": True}

@@ -43,6 +43,15 @@ gt_redact() {
   sed -E "${args[@]}" | gt_redact_credential
 }
 
+# Filter for a reply: a JSON reply is first written out again, so any escaping of the session value
+# (\/, \uXXXX) reads as redact expects it.
+gt_redact_reply() {
+  local body json
+  body=$(cat)
+  if [[ -n ${GT_PAGE_SESSION:-} && $body == *\\* ]] && json=$(jq -c . <<< "$body" 2>/dev/null) && [ -n "$json" ]; then body=$json; fi
+  printf '%s\n' "$body" | gt_redact
+}
+
 gt_redact_text() { printf '%s\n' "$1" | gt_redact; }
 
 gt_run_tag() {
@@ -105,7 +114,7 @@ gt_practice_call() {
   fi
   GT_HTTP=$GT_PR_CODE
   case $GT_HTTP in 2[0-9][0-9]) gt_session_from "$GT_PR_BODY" ;; esac
-  printf '%s\n' "$GT_PR_BODY" | gt_redact > "$GT_REPLY"
+  printf '%s\n' "$GT_PR_BODY" | gt_redact_reply > "$GT_REPLY"
 }
 
 gt_reply() {
