@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.0 (2026-12-16)
+
+### Guided testing
+
+- New skill `guided-testing`: an agent writes small scripted checks against a real service's sandbox, a person runs them in their own terminal with their own credentials, and every answer ends up in one results file the agent reads to update the spec or plan.
+- The runner makes the calls, shows what to look at, asks what only a person can see, waits with a limit and resumes where it stopped, and refuses live credentials. Practice mode runs the same tests with canned replies and no credential.
+- The runner is copied into the project with `install-runner.sh`, so it keeps working when the plugin updates. It needs bash 3.2 or newer; `start.sh` is sourced in zsh or bash. Re-running the installer updates the runner and leaves the project's own service file and tests alone.
+- The credential is typed at a hidden prompt and never written to a file, the environment, the arguments of a process or the shell history.
+- `results.md` carries every answer with its time, marks late checks, says `PARTIAL` while any row is open, and lists what needs attention.
+- Page steps test a service's embedded component that stays in the page (an onboarding form, a payment element). A test declares the page in a few lines (`PAGE_<step>`: the component file, its time limit, what to do, which question fills which row) and the step calls `gt_page`. A local page on `127.0.0.1` holds the component, shows one action at a time, and its answers are saved as rows under every rule terminal answers follow. A closed page, a page out of time or a component that did not load is inconclusive, never a no. The server is `python3` standard library only, the address opens the page once (an HttpOnly cookie), and answers need that cookie and the token of the last page load, and `Host` and `Origin` are checked; a real page gets no policy header that could hide a popup or sign-in window. The page gets only a publishable key (hidden prompt, live keys refused) and a session value the runner fetches with `gt_call --session`, which is never saved. Practice shows the same page with a stand-in and loads and fetches nothing from outside `127.0.0.1`; without a terminal no browser opens.
+- New `guided-tests` key in the `## Skill paths` block (default `guided-tests`); `guided-testing` asks once when it is missing.
+- Tests: `tests/guided-testing*.test.sh` (page steps: `tests/guided-testing-page.test.sh`, driven over HTTP with no browser and no network).
+
 ## 1.2.2 (2026-11-18)
 
 ### Chief: resumed runs and steadier gauges
