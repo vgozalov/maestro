@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import re
 import shlex
 import shutil
 import signal
@@ -16,6 +17,7 @@ import time
 import unittest
 import unittest.mock
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -379,9 +381,49 @@ class BoardTest(Workspace):
         self.codex_record(run, "build-2")
         card = next(item for item in self.board()["runs"] if item["id"] == run.name)
         worker = next(a for a in card["agents"] if a["id"] == "claude-c1")
-        self.assertEqual(worker["context"], {"last": 30_010, "peak": 52_100})
+        self.assertEqual(worker["context"], {"first": 52_100, "last": 30_010, "peak": 52_100})
         self.assertIsNone(next(a for a in card["agents"] if a["provider"] == "chatgpt")["context"])
         self.assertNotIn("context", worker["tokens"])
+
+    def test_what_filled_the_context_is_estimated_by_part_and_tool(self):
+        run = self.start(title="X")
+        first = {"input_tokens": 0, "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 3_000}
+        self.transcript("c1", f"Run: {run}   Task: 1   Role: implement", [("claude-sonnet-5-5", first), ("claude-sonnet-5-5", BARE)])
+        path = self.projects / "agent-c1.jsonl"
+        lines = [json.loads(line) for line in path.read_text().splitlines()]
+        at = lines[0]["timestamp"]
+        attach = lambda kind, **fields: {"type": "attachment", "timestamp": at, "attachment": {"type": kind, **fields}}
+        lines[1:1] = [attach("instructions", content="x" * 4_000), attach("skill_listing", content="s" * 800),
+                      attach("hook_additional_context", content="h" * 400), attach("prompt_snapshot", content="p" * 99_999)]
+        lines[-2]["message"]["content"].append({"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}})
+        lines.insert(-1, {"type": "user", "timestamp": at, "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "o" * 2_000}, {"type": "tool_result", "tool_use_id": "t9", "content": "q" * 400}]}})
+        path.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+        card = next(item for item in self.board()["runs"] if item["id"] == run.name)
+        parts = next(a for a in card["agents"] if a["id"] == "claude-c1")["context_parts"]
+        self.assertEqual({key: parts[key] for key in ("instructions", "skills", "hooks", "tool_listings")},
+                         {"instructions": 1_000, "skills": 200, "hooks": 100, "tool_listings": 0})
+        self.assertEqual((parts["tool_outputs"], parts["by_tool"]), (600, {"Bash": 500, "other": 100}))
+        self.assertEqual(parts["system"], 3_000 - 1_300)  # the first call less what was added before it
+        self.assertEqual(parts["unattributed"], 0)  # the last call (5 tokens) is smaller than the parts named
+        context = card["context"]
+        self.assertEqual((context["agents"], context["first_total"], context["last_total"]), (1, 3_000, 5))
+        self.assertEqual(context["parts"]["tool_outputs"], 600)
+        self.assertEqual(context["by_tool"], [["Bash", 500], ["other", 100]])
+
+    def test_the_run_adds_up_its_agents_context_and_counts_codex_apart(self):
+        rows = [{"provider": "claude", "context": {"first": 100, "last": 900, "peak": 950},
+                 "context_parts": {"system": 60, "tool_outputs": 500, "unattributed": 40, "by_tool": {"Bash": 300, "Read": 200}}},
+                {"provider": "claude", "context": {"first": 200, "last": 300, "peak": 300},
+                 "context_parts": {"system": 150, "hooks": 5, "tool_outputs": 50, "by_tool": {"Read": 50}}},
+                {"provider": "claude", "superseded": True, "context": {"first": 999, "last": 999, "peak": 999}},
+                {"provider": "chatgpt", "context": None}]
+        context = chief.run_context(rows)
+        self.assertEqual((context["agents"], context["codex_agents"], context["first_avg"], context["last_total"], context["peak"]), (2, 1, 150, 1_200, 950))
+        self.assertEqual({key: context["parts"][key] for key in ("system", "hooks", "tool_outputs", "unattributed")},
+                         {"system": 210, "hooks": 5, "tool_outputs": 550, "unattributed": 40})
+        self.assertEqual(context["by_tool"], [["Bash", 300], ["Read", 250]])
+        self.assertEqual(chief.run_context([{"provider": "chatgpt"}]), {"agents": 0, "codex_agents": 1})
 
     def test_cache_writes_and_reads_use_their_own_prices(self):
         usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 1_000_000,
@@ -582,6 +624,10 @@ import http.server, json, os, sys
 port, health = int(sys.argv[2]), sys.argv[3]  # argv[1] is "serve", as in a real dashboard's command line
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/health" and health == "slow":  # a dashboard busy building: it answers, but too late
+            import time
+            time.sleep(30)
+            return
         if self.path == "/health" and health != "none":
             body = json.dumps({"app": "chief-dashboard", "version": int(health), "pid": os.getpid()}).encode()
             self.send_response(200)
@@ -665,6 +711,15 @@ class EnsureDashboardTest(unittest.TestCase):
         result = chief.ensure_dashboard(self.port)
         self.assertEqual(result["server"], "replaced", result)
         self.assertIsNotNone(old.wait(timeout=5))
+
+    @unittest.skipUnless(shutil.which("lsof"), "finding a server without /health needs lsof")
+    def test_a_busy_dashboard_is_left_running(self):
+        busy = self.fake("slow", script_name="chief-run.py")
+        with unittest.mock.patch.object(chief, "HEALTH_RETRY_SECONDS", 0.5):
+            result = chief.ensure_dashboard(self.port)
+        self.assertEqual(result["server"], "running", result)
+        self.assertIn("busy", result["detail"])
+        self.assertIsNone(busy.poll(), "a dashboard that answers slowly is never killed")
 
     def test_another_program_on_the_port_is_left_alone(self):
         other = self.fake("none", script_name="other-app.py")
@@ -750,6 +805,478 @@ class ActivityTest(Workspace):
         acts, _ = chief.codex_acts(str(log))
         self.assertEqual([text for _, text in acts], ["Edit ui/Panel.jsx", "Bash rg bitDepth src/"])
         self.assertIsNotNone(acts[0][0], "the newest call carries the log's time")
+
+
+class BadRecordTest(Workspace):
+    """One record the board cannot read never takes the board down (#24)."""
+
+    def events(self, *commands):
+        log = Path(self.folder.name) / "events.jsonl"
+        log.write_text("\n".join(json.dumps({"type": "item.completed", "item": {"id": str(n), "type": "command_execution", "command": c}})
+                                 for n, c in enumerate(commands)) + "\n")
+        return str(log)
+
+    def test_an_empty_codex_command_is_a_plain_bash_call(self):
+        for command in ("/bin/zsh -lc ''", '/bin/zsh -lc "   "', "", None):
+            acts, _ = chief.codex_acts(self.events(command))
+            self.assertEqual([text for _, text in acts], ["Bash"], command)
+        acts, _ = chief.codex_acts(self.events('/bin/zsh -lc "npm test"'))
+        self.assertEqual([text for _, text in acts], ["Bash npm test"])
+
+    def test_events_that_are_not_objects_are_skipped(self):
+        log = Path(self.folder.name) / "events.jsonl"
+        log.write_text('1\n"text"\n[1]\n{"type": "item.completed", "item": "x"}\n')
+        self.assertEqual(chief.codex_acts(str(log))[0], [])
+
+    def test_an_unreadable_codex_record_is_a_row_and_the_others_load(self):
+        run = self.start(title="X")
+        self.codex_record(run, "good")
+        self.codex_record(run, "bad", usage=[1, 2])  # valid JSON the row code cannot read
+        card = next(card for card in self.board()["runs"] if card["id"] == run.name)
+        rows = {agent["id"]: agent for agent in card["agents"]}
+        self.assertEqual(rows["codex-good"]["status"], "done")
+        self.assertEqual(rows["codex-bad"]["status"], "unreadable")
+        self.assertIn("AttributeError", rows["codex-bad"]["error"])
+        self.assertEqual(card["totals"]["chatgpt"]["agents"], 2)
+
+    def test_a_run_that_cannot_be_built_is_a_card_with_its_error(self):
+        good, bad = self.start(title="Good"), self.start(title="Bad", text="Another task")
+        state = json.loads((bad / "run.json").read_text())
+        (bad / "run.json").write_text(json.dumps({**state, "phases": 5}))
+        board = self.board()
+        cards = {card["title"]: card for card in board["runs"]}
+        self.assertNotIn("error", cards["Good"])
+        self.assertIn("error", cards["Bad"])
+        self.assertEqual(cards["Bad"]["agents"], [])
+        damaged = self.start(title="Damaged", text="A third task")
+        state = json.loads((damaged / "run.json").read_text())
+        (damaged / "run.json").write_text(json.dumps({**state, "started": 5, "ended": ["x"]}))
+        self.assertIn("Damaged", [card["title"] for card in self.board()["runs"]])  # odd field types never stop the list
+
+    def test_an_error_is_logged_once(self):
+        chief._REPORTED.clear()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            for _ in range(3):
+                chief.report_error("/x/codex-a.json", IndexError("list index out of range"))
+        self.assertEqual(err.getvalue().count("IndexError"), 1)
+
+
+class ArchiveStoreTest(Workspace):
+    """Archived runs are read from their saved cards: they outlive their transcripts and their folder (#23)."""
+
+    def archived_board(self):
+        return chief.build_board(str(self.repo), config_dir=str(self.config), prices=PRICES, with_git=False, archived=True)
+
+    def test_an_archived_run_keeps_its_agents_after_the_transcripts_are_deleted(self):
+        run = self.start(title="X")
+        self.transcript("a1", f"Run: {run}   Task: 1   Role: implement", [("claude-sonnet-5-5", BARE)])
+        self.board()
+        chief.archive_runs(str(self.repo), [run.name], config_dir=str(self.config), prices=PRICES)
+        shutil.rmtree(self.config / "projects")
+        card = next(card for card in self.archived_board()["runs"] if card["id"] == run.name)
+        self.assertEqual([agent["id"] for agent in card["agents"]], ["claude-a1"])
+        self.assertGreater(card["totals"]["claude"]["tokens"], 0)
+
+    def test_a_run_whose_folder_is_gone_stays_in_the_archive(self):
+        run = self.start(title="Gone")
+        self.transcript("a1", f"Run: {run}   Task: 1   Role: implement", [("claude-sonnet-5-5", BARE)])
+        self.board()
+        shutil.rmtree(run)
+        self.assertNotIn("Gone", [card["title"] for card in self.board()["runs"]])
+        archived = self.archived_board()
+        card = next(card for card in archived["runs"] if card["title"] == "Gone")
+        self.assertTrue(card["gone"])
+        self.assertEqual(len(card["agents"]), 1)
+        self.assertGreaterEqual(self.board()["archived_count"], 1)
+
+    def test_the_dashboard_archives_from_the_saved_card(self):
+        run = self.start(title="X")
+        self.board()
+        with unittest.mock.patch.object(chief, "build_cards", side_effect=AssertionError("rebuilt")):
+            chief.archive_runs(str(self.repo), [run.name], saved=True)
+        self.assertTrue(chief.read_json(chief.pointer_path(str(self.repo.resolve()), run.name))["archived"])
+
+
+class PruneStoreTest(Workspace):
+    def test_the_oldest_live_run_sets_what_is_kept(self):
+        run = self.start(title="X")
+        store = unittest.mock.Mock()
+        store.prune.return_value = 0
+        chief.prune_store(store, str(self.repo))
+        started = chief.parse_time(chief.read_json(run / "run.json")["started"])
+        self.assertEqual(store.prune.call_args[0][0], int((started - chief.PRUNE_MARGIN_SECONDS) * 1e9))
+
+    def test_archived_runs_do_not_hold_the_store(self):
+        run = self.start(title="X")
+        chief.archive_runs(str(self.repo), [run.name], config_dir=str(self.config), prices=PRICES)
+        store = unittest.mock.Mock()
+        chief.prune_store(store, str(self.repo))
+        self.assertGreater(store.prune.call_args[0][0], (time.time() - chief.PRUNE_MARGIN_SECONDS - 60) * 1e9)
+
+
+class DashboardLifecycleTest(Workspace):
+    """Phase 3: the running record, status and stop, and stale code."""
+
+    def serve(self, *extra, script=SCRIPT):
+        port = free_port()
+        server = subprocess.Popen([sys.executable, "-B", str(script), "serve", "--port", str(port), "--refresh-usage", "0", *extra],
+                                  cwd=self.repo, env={k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"}
+                                  | {"CLAUDE_CONFIG_DIR": str(self.config)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(server.wait)
+        self.addCleanup(lambda: server.poll() is None and server.terminate())
+        deadline = time.time() + 8
+        while chief.dashboard_health(port) is None and time.time() < deadline:
+            time.sleep(0.05)
+        return server, port
+
+    def test_status_reports_the_dashboard_and_stop_stops_it_and_removes_its_record(self):
+        server, port = self.serve()
+        record_path = Path(os.environ["CHIEF_HOME"]) / "dashboard.json"
+        record = json.loads(record_path.read_text())
+        self.assertEqual((record["pid"], record["port"]), (server.pid, port))
+        self.assertEqual(os.stat(record_path).st_mode & 0o777, 0o600)
+        status = chief.dashboard_status(port)
+        self.assertEqual((status["running"], status["current"], status["pid"], status["stale"]), (True, True, server.pid, False))
+        self.assertIsInstance(status["uptime_s"], int)
+        self.assertTrue(chief.stop_dashboard(port)["stopped"])
+        server.wait(timeout=10)
+        self.assertFalse(record_path.exists())
+        self.assertFalse(chief.dashboard_status(port)["running"])
+        self.assertEqual(chief.stop_dashboard(port), {"stopped": False, "detail": f"no chief dashboard on port {port}"})
+
+    def test_a_record_whose_process_is_gone_is_ignored(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        port = free_port()
+        chief.write_private_json(chief.dashboard_record_path(), {"pid": gone.pid, "port": port})
+        status = chief.dashboard_status(port)
+        self.assertFalse(status["running"])
+        self.assertIn("stale", status["detail"])
+
+    def test_a_dashboard_whose_code_changed_says_so_and_is_not_current(self):
+        copy = Path(self.folder.name) / "plugin" / "skills"
+        shutil.copytree(SCRIPT.parent.parent.parent, copy, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        script = copy / "chief" / "scripts" / "chief-run.py"
+        _, port = self.serve(script=script)
+        self.assertTrue(chief.dashboard_running(port))
+        stamp = time.time() + 5
+        os.utime(script, (stamp, stamp))
+        deadline = time.time() + 15
+        while not (chief.dashboard_health(port) or {}).get("stale") and time.time() < deadline:
+            time.sleep(0.5)
+        self.assertTrue(chief.dashboard_health(port)["stale"])
+        self.assertFalse(chief.dashboard_running(port), "the next chief run replaces it")
+
+
+class PanelsTest(Workspace):
+    """Phase 4: panels running beside the dashboard find each other through ~/.chief/panels."""
+
+    def panel(self, app="memory", mode=0o600, **fields):
+        folder = Path(chief.panels_dir())
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{app}.json"
+        path.write_text(json.dumps({"app": app, "name": "Memory", "version": "0.4", "url": "http://127.0.0.1:8080/", "pid": os.getpid(), **fields}))
+        os.chmod(path, mode)
+        return path
+
+    def test_only_live_local_panels_this_user_alone_can_write_are_listed(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        self.panel()
+        self.panel("shared", mode=0o666)
+        self.panel("dead", pid=gone.pid)
+        self.panel("remote", url="http://evil.example/")
+        self.panel("chief-dashboard")
+        self.assertEqual([panel["app"] for panel in chief.read_panels()], ["memory"])
+
+    def test_the_dashboard_announces_itself_and_lists_the_others(self):
+        self.panel()
+        port = free_port()
+        server = subprocess.Popen([sys.executable, "-B", str(SCRIPT), "serve", "--port", str(port), "--refresh-usage", "0"],
+                                  cwd=self.repo, env=dict(os.environ) | {"CLAUDE_CONFIG_DIR": str(self.config)},
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(server.wait)
+        self.addCleanup(lambda: server.poll() is None and server.terminate())
+        deadline = time.time() + 8
+        while chief.dashboard_health(port) is None and time.time() < deadline:
+            time.sleep(0.05)
+        own = json.loads((Path(chief.panels_dir()) / "chief-dashboard.json").read_text())
+        self.assertEqual((own["pid"], own["url"]), (server.pid, f"http://127.0.0.1:{port}/"))
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/panels.json", headers={"X-Chief-Dashboard": "1"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(json.loads(response.read()), [{"app": "memory", "name": "Memory", "version": "0.4", "url": "http://127.0.0.1:8080/"}])
+        server.terminate()
+        server.wait(timeout=10)
+        self.assertFalse((Path(chief.panels_dir()) / "chief-dashboard.json").exists())
+
+
+class ConnectionCapTest(unittest.TestCase):
+    def test_connections_past_the_cap_are_closed_at_once(self):
+        release = threading.Event()
+
+        class Slow(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                release.wait(10)
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+        with unittest.mock.patch.object(chief, "MAX_CONNECTIONS", 2):
+            server = chief.DashboardServer(("127.0.0.1", 0), Slow)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            port = server.server_address[1]
+            held = [socket.create_connection(("127.0.0.1", port)) for _ in range(2)]
+            for connection in held:
+                connection.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            time.sleep(0.3)
+            extra = socket.create_connection(("127.0.0.1", port))
+            extra.settimeout(3)
+            extra.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            try:
+                answer = extra.recv(100)
+            except ConnectionResetError:  # closed with our request unread: a reset, which is a close too
+                answer = b""
+            self.assertEqual(answer, b"", "closed without an answer")
+            extra.close()
+            release.set()
+            for connection in held:
+                connection.settimeout(5)
+                self.assertIn(b"204", connection.recv(100))
+                connection.close()
+            time.sleep(0.2)
+            self.assertEqual(server.open_connections, 0)
+
+
+class CollectorTest(unittest.TestCase):
+    """The board is built in the background; a request serves the last build (#17, #24)."""
+
+    def collector(self, build, **kwargs):
+        collector = chief.Collector(build, interval=kwargs.pop("interval", 30), **kwargs)
+        return collector.start()
+
+    def test_requests_share_the_last_build(self):
+        calls = []
+        collector = self.collector(lambda view: calls.append(view) or {"generated": str(len(calls)), "runs": []})
+        first = collector.get("active", wait=5)
+        again = [collector.get("active", wait=5) for _ in range(5)]
+        self.assertEqual(calls, ["active"])
+        self.assertTrue(all(result is first for result in again))
+        self.assertTrue(collector.last["ok"])
+
+    def test_the_etag_ignores_the_timestamp(self):
+        stamps = iter(["a", "b"])
+        collector = self.collector(lambda view: {"generated": next(stamps), "runs": [{"key": "k", "agents": []}]})
+        first = collector.get("active", wait=5)["etag"]
+        collector.kick(wait=5)
+        self.assertEqual(collector.get("active")["etag"], first)
+
+    def test_a_kick_waits_for_a_fresh_build(self):
+        values = iter(range(100))
+        collector = self.collector(lambda view: {"generated": "x", "n": next(values)})
+        before = json.loads(collector.get("active", wait=5)["body"])["n"]
+        collector.kick(wait=5)
+        self.assertGreater(json.loads(collector.get("active")["body"])["n"], before)
+
+    def test_the_archived_view_is_built_only_while_asked_for(self):
+        calls = []
+        collector = self.collector(lambda view: calls.append(view) or {"generated": "x"})
+        collector.get("active", wait=5)
+        self.assertNotIn("archived", calls)
+        collector.get("archived", wait=5)
+        self.assertIn("archived", calls)
+
+    def test_a_failing_build_is_reported_and_an_older_board_kept(self):
+        outcomes = iter([{"generated": "x", "runs": []}, ValueError("broken")])
+
+        def build(view):
+            outcome = next(outcomes)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        collector = self.collector(build)
+        good = collector.get("active", wait=5)
+        with contextlib.redirect_stderr(io.StringIO()):
+            collector.kick(wait=5)
+        self.assertIs(collector.get("active"), good)
+        self.assertEqual(collector.failing(), "ValueError: broken")
+
+    def test_the_store_is_tidied_after_a_build_and_its_failure_is_contained(self):
+        tidied = threading.Event()
+
+        def tidy():
+            tidied.set()
+            raise OSError("disk full")
+        with contextlib.redirect_stderr(io.StringIO()):
+            collector = self.collector(lambda view: {"generated": "x"}, tidy=tidy)
+            self.assertTrue(tidied.wait(5))
+            collector.kick(wait=5)
+        self.assertTrue(collector.last["ok"])
+
+    def test_a_saved_board_is_served_before_the_first_build(self):
+        gate = threading.Event()
+        collector = self.collector(lambda view: gate.wait(5) and {"generated": "new"}, saved={"active": {"body": "{}", "etag": '"old"'}})
+        self.assertEqual(collector.get("active", wait=0)["etag"], '"old"')
+        gate.set()
+
+
+class StoreTest(unittest.TestCase):
+    """dashboard_store: transcripts are read once, then only what was appended."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.store = chief.store_module().Store(os.path.join(self.folder.name, "home", "dashboard.sqlite3"))
+        self.addCleanup(self.store.close)
+        self.path = os.path.join(self.folder.name, "t.jsonl")
+        self.seen = []
+
+    def facts(self, text, line_no):
+        self.seen.append(line_no)
+        return chief.transcript_facts(text, line_no)
+
+    def line(self, n, marker=""):
+        return json.dumps({"type": "assistant", "timestamp": "2026-11-12T10:00:00Z", "uuid": f"u{n}",
+                           "message": {"id": f"m{n}", "model": "claude-sonnet-5-5", "usage": {"input_tokens": n, "output_tokens": 1},
+                                       "content": [{"type": "text", "text": f"reply {n} {marker}"}]}}) + "\n"
+
+    def test_the_file_is_private(self):
+        self.assertEqual(os.stat(self.store.path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.dirname(self.store.path)).st_mode & 0o777, 0o700)
+
+    def test_only_appended_lines_are_read(self):
+        Path(self.path).write_text(self.line(1) + self.line(2))
+        self.store.sync(self.path, self.facts)
+        with open(self.path, "a") as handle:
+            handle.write(self.line(3))
+        file = self.store.sync(self.path, self.facts)
+        self.assertEqual(self.seen, [0, 1, 2])
+        self.assertEqual([row["input"] for row in self.store.records(self.path)], [1, 2, 3])
+        self.assertEqual(file["last_text"], "reply 3")
+        self.store.sync(self.path, self.facts)
+        self.assertEqual(self.seen, [0, 1, 2], "an unchanged file is not read")
+
+    def test_a_line_still_being_written_waits(self):
+        whole = self.line(2)
+        Path(self.path).write_text(self.line(1) + whole[:20])
+        self.store.sync(self.path, self.facts)
+        self.assertEqual(len(self.store.records(self.path)), 1)
+        with open(self.path, "a") as handle:
+            handle.write(whole[20:])
+        self.store.sync(self.path, self.facts)
+        self.assertEqual([row["input"] for row in self.store.records(self.path)], [1, 2])
+
+    def test_a_rewritten_file_is_read_again(self):
+        Path(self.path).write_text(self.line(1) + self.line(2))
+        self.store.sync(self.path, self.facts)
+        Path(self.path).write_text(self.line(7) + self.line(8) + self.line(9))  # longer, different bytes before the old offset
+        self.store.sync(self.path, self.facts)
+        self.assertEqual([row["input"] for row in self.store.records(self.path)], [7, 8, 9])
+
+    def test_a_chat_that_is_not_a_chiefs_keeps_no_records_until_it_becomes_one(self):
+        Path(self.path).write_text(self.line(1, "20261212-0101-plan"))
+        file = self.store.sync(self.path, self.facts, main=True)
+        self.assertEqual((file["ours"], self.store.records(self.path)), (0, []))
+        self.assertFalse(self.store.names_run(self.path, "20261212-0101-plan"))
+        with open(self.path, "a") as handle:
+            handle.write(self.line(2, "chief-run.py phase 20261212-0101-plan /r/.chief/runs/20261212-0101-plan"))
+        file = self.store.sync(self.path, self.facts, main=True)
+        self.assertEqual(file["ours"], 1)
+        self.assertEqual([row["input"] for row in self.store.records(self.path)], [1, 2], "read again from the start")
+        self.assertTrue(self.store.names_run(self.path, "20261212-0101-plan"))
+        self.assertTrue(self.store.names_dir(self.path, "/r/.chief/runs/20261212-0101-plan"))
+        self.assertFalse(self.store.names_run(self.path, "20261212-0102"))
+
+    def test_run_folders_with_spaces_are_found(self):
+        Path(self.path).write_text(self.line(1, 'chief-run.py start; cd \\"/w/My Project/.chief/runs/20261212-0101-x\\"'))
+        self.store.sync(self.path, self.facts, main=True)
+        self.assertTrue(self.store.names_dir(self.path, "/w/My Project/.chief/runs/20261212-0101-x"))
+
+    def test_old_and_deleted_files_are_pruned_and_read_again_when_needed(self):
+        old, new = self.path, os.path.join(self.folder.name, "new.jsonl")
+        Path(old).write_text(self.line(1))
+        Path(new).write_text(self.line(2))
+        os.utime(old, ns=(1_000_000_000, 1_000_000_000))
+        self.store.sync(old, self.facts)
+        self.store.sync(new, self.facts)
+        self.assertEqual(self.store.prune(2_000_000_000), 1)
+        self.assertIsNone(self.store.file(old))
+        self.assertEqual(len(self.store.records(new)), 1)
+        self.store.sync(old, self.facts)
+        self.assertEqual([row["input"] for row in self.store.records(old)], [1])
+        os.remove(new)
+        self.assertEqual(self.store.prune(0), 1)
+        self.assertEqual(self.store.records(new), [])
+        self.assertEqual(self.store.db.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+
+    def test_cards_are_written_only_when_they_change_and_survive_a_new_schema(self):
+        self.assertTrue(self.store.save_card("k", {"a": 1}, "t"))
+        self.assertFalse(self.store.save_card("k", {"a": 1}, "t"))
+        self.store.set_meta("schema", "0")
+        self.store.close()
+        again = chief.store_module().Store(self.store.path)
+        self.addCleanup(again.close)
+        self.assertEqual(again.card("k"), {"a": 1})
+
+
+class RecoveryCommandTest(unittest.TestCase):
+    def test_the_page_names_this_script_quoted_for_a_shell(self):
+        page = chief.dashboard_page()
+        self.assertNotIn("/*RECOVERY*/", page)
+        self.assertNotIn("<chief skill>", page)
+        command = json.loads(re.search(r"const RECOVERY = (\"(?:[^\"\\\\]|\\\\.)*\")", page).group(1))
+        self.assertEqual(shlex.split(command)[1:], [str(SCRIPT.resolve()), "dashboard"])
+
+    def test_the_idle_exit_is_off_unless_set(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CHIEF_DASHBOARD_IDLE_HOURS", None)
+            self.assertEqual(chief.auto_idle_hours(), 0)
+            os.environ["CHIEF_DASHBOARD_IDLE_HOURS"] = "6"
+            self.assertEqual(chief.auto_idle_hours(), 6)
+            os.environ["CHIEF_DASHBOARD_IDLE_HOURS"] = "soon"
+            self.assertEqual(chief.auto_idle_hours(), 0)
+
+
+FAILING_SERVER = """
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("chief_run", sys.argv[1])
+chief = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(chief)
+def boom(*args, **kwargs):
+    raise IndexError("list index out of range")
+chief.build_board = boom
+sys.argv = ["chief-run.py", "serve", "--port", sys.argv[2], "--refresh-usage", "0"]
+sys.exit(chief.main())
+"""
+
+
+class FailingBuildTest(unittest.TestCase):
+    """A board build that raises answers 500 with the error, and /health says the board is failing (#24)."""
+
+    def test_the_error_reaches_the_page_and_health(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        script = Path(folder.name) / "failing.py"
+        script.write_text(FAILING_SERVER)
+        port = free_port()
+        server = subprocess.Popen([sys.executable, "-B", str(script), str(SCRIPT), str(port)], cwd=folder.name,
+                                  env=os.environ | {"CHIEF_HOME": folder.name}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(server.wait)
+        self.addCleanup(server.terminate)
+        deadline = time.time() + 8
+        while chief.port_free(port) and time.time() < deadline:
+            time.sleep(0.05)
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/board.json", headers={"X-Chief-Dashboard": "1"})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        with caught.exception as error:
+            self.assertEqual(error.code, 500)
+            self.assertEqual(json.loads(error.read())["error"], "IndexError: list index out of range")
+        health = chief.dashboard_health(port)
+        self.assertFalse(health["last_build"]["ok"])
+        self.assertIn("IndexError", health["last_build"]["error"])
 
 
 class PlanTasksTest(Workspace):
@@ -1449,9 +1976,15 @@ class DashboardServerTest(Workspace):
         while chief.port_free(self.port) and time.time() < deadline:
             time.sleep(0.05)
 
+    def token(self):
+        """The write token in the page this server serves."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=10) as response:
+            return re.search(r'const TOKEN = "([^"]*)"', response.read().decode()).group(1)
+
     def post(self, body, header=True):
         request = urllib.request.Request(f"http://127.0.0.1:{self.port}/archive", data=json.dumps(body).encode(), method="POST",
-                                         headers={"Content-Type": "application/json", **({"X-Chief-Dashboard": "1"} if header else {})})
+                                         headers={"Content-Type": "application/json", "X-Chief-Token": self.token(),
+                                                  **({"X-Chief-Dashboard": "1"} if header else {})})
         try:
             with urllib.request.urlopen(request, timeout=10) as response:
                 return response.status, json.loads(response.read())
@@ -1469,6 +2002,62 @@ class DashboardServerTest(Workspace):
                 return error.code, error.read().decode()
 
     OK = {"X-Chief-Dashboard": "1"}
+
+    def test_an_unchanged_board_answers_304(self):
+        self.start(title="X")
+        request = urllib.request.Request(f"http://127.0.0.1:{self.port}/board.json", headers=self.OK)
+        with urllib.request.urlopen(request, timeout=20) as response:
+            etag = response.headers["ETag"]
+        self.assertTrue(etag)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(urllib.request.Request(request.full_url, headers={**self.OK, "If-None-Match": etag}), timeout=20)
+        with caught.exception as error:
+            self.assertEqual(error.code, 304)
+
+    def eventually(self, path, check, timeout=15):
+        """The JSON at path once check(data) holds; the collector rebuilds every few seconds."""
+        deadline = time.time() + timeout
+        while True:
+            status, text = self.get(path, self.OK)
+            data = json.loads(text) if status == 200 else None
+            if data is not None and check(data):
+                return data
+            if time.time() > deadline:
+                self.fail(f"{path} never matched: {status} {text[:300]}")
+            time.sleep(0.3)
+
+    def test_the_index_keeps_little_per_agent_and_run_json_has_the_whole_card(self):
+        run = self.start(title="X")
+        self.transcript("a1", f"Run: {run}   Task: 1   Role: implement", [("claude-sonnet-5-5", {"input_tokens": 1, "output_tokens": 1})])
+        key = chief.run_key(str(self.repo.resolve()), run.name)
+        board = self.eventually("/board.json", lambda data: any(card["agents"] for card in data["runs"]))
+        agent = next(card for card in board["runs"] if card["key"] == key)["agents"][0]
+        self.assertLessEqual(set(agent), set(chief.INDEX_AGENT_KEYS))
+        status, text = self.get(f"/run.json?key={urllib.parse.quote(key)}", self.OK)
+        self.assertEqual(status, 200)
+        full = json.loads(text)["agents"][0]
+        self.assertIn("DONE from a1", full["report"])
+        self.assertTrue(full["has_transcript"])
+        self.assertFalse([name for name in full if name.startswith("_")])
+        self.assertEqual(self.get("/run.json?key=nope", self.OK)[0], 404)
+        self.assertEqual(self.get(f"/run.json?key={urllib.parse.quote(key)}")[0], 403)
+
+    def test_the_archive_page_matches_the_date_as_shown_and_the_checkout(self):
+        index = {"runs": [{"title": "A", "repo": "/w/a", "started": "2026-12-18T12:00:00Z"},
+                          {"title": "B", "repo": "/w/b", "started": "2026-12-18T12:00:00Z"},
+                          {"title": "C", "repo": "/w/a", "started": "2026-11-02T12:00:00Z"}]}
+        self.assertEqual([card["title"] for card in chief.board_page(index, "18 dec")["runs"]], ["A", "B"])
+        page = chief.board_page(index, "", 1, 0, "/w/a")
+        self.assertEqual(([card["title"] for card in page["runs"]], page["total"]), (["A"], 2))
+
+    def test_the_archive_is_searched_and_paged_on_the_server(self):
+        runs = [self.start(title=title) for title in ("Rate limits for checkout", "Docs typo", "Checkout retries")]
+        chief.archive_runs(str(self.repo), [run.name for run in runs])
+        found = self.eventually("/board.json?view=archived&q=checkout&limit=1", lambda data: data["total"] == 2)
+        self.assertEqual(len(found["runs"]), 1)
+        rest = self.eventually("/board.json?view=archived&q=checkout&limit=1&offset=1", lambda data: data["total"] == 2)
+        self.assertEqual({found["runs"][0]["title"], rest["runs"][0]["title"]}, {"Rate limits for checkout", "Checkout retries"})
+        self.assertEqual(self.get("/board.json?view=archived&limit=x", self.OK)[0], 400)
 
     def test_transcript_is_served_only_for_known_agents(self):
         run = self.start(title="X")
@@ -1563,8 +2152,9 @@ class DashboardServerTest(Workspace):
                 error.close()
                 return error.code
 
-        js = {"Content-Type": "application/json", "X-Chief-Dashboard": "1"}
+        js = {"Content-Type": "application/json", "X-Chief-Dashboard": "1", "X-Chief-Token": self.token()}
         for path in ("/open-chat", "/archive"):
+            self.assertEqual(post(path, {"key": key}, **{**js, "X-Chief-Token": "from-another-start"}), 403)
             self.assertEqual(post(path, {"key": key}, **js, Host="evil.example:80"), 403)
             self.assertEqual(post(path, {"key": key}, **js, Origin="http://evil.example"), 403)
         self.assertEqual(post("/open-chat", {"key": key}, **{"Content-Type": "application/json"}), 403)
@@ -1576,14 +2166,14 @@ class DashboardServerTest(Workspace):
         run = self.start(title="X")
         key = chief.run_key(str(self.repo.resolve()), run.name)
         state = json.loads((run / "run.json").read_text())
-        (run / "run.json").write_text(json.dumps({**state, "started": 5}))  # valid JSON the card code cannot read
+        (run / "run.json").write_text(json.dumps({**state, "phases": 5}))  # valid JSON the card code cannot read
         request = urllib.request.Request(f"http://127.0.0.1:{self.port}/open-chat", data=json.dumps({"key": key}).encode(), method="POST",
-                                         headers={"Content-Type": "application/json", "X-Chief-Dashboard": "1"})
+                                         headers={"Content-Type": "application/json", "X-Chief-Dashboard": "1", "X-Chief-Token": self.token()})
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(request, timeout=10)
         with caught.exception as error:
             self.assertEqual(error.code, 500)
-            self.assertIn("replace", json.loads(error.read())["error"])
+            self.assertIn("not iterable", json.loads(error.read())["error"])
 
 
 class OpenChatTest(Workspace):

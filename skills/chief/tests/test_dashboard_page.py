@@ -441,6 +441,22 @@ class RefreshTest(unittest.TestCase):
     BOARD = sample_board([sample_run()])
     SERVE = """fetch = async (url, init) => {{ __fetches.push([String(url), init || {{}}]); return {{ ok: true, text: async () => JSON.stringify({{ ...{board}, generated: String(Math.random()) }}) }} }}"""
 
+
+    def test_the_open_run_takes_its_agents_from_run_json(self):
+        index = sample_board([sample_run(key="r1@abc")])
+        full = {"key": "r1@abc", "agents": [{"id": "claude-w1", "kind": "implement", "role": "implement", "provider": "claude",
+                                             "model": "claude-sonnet-5-5", "status": "done", "report": "FULL REPORT"}]}
+        out = run_page(f"""active = {json.dumps(index)}
+          fetch = async (u, i) => {{ __fetches.push([String(u), i || {{}}]); return {{ ok: true, status: 200, headers: {{ get: () => null }},
+            text: async () => JSON.stringify(String(u).startsWith('/run.json') ? {json.dumps(full)} : {{ key: 'other', agents: [] }}) }} }}
+          const fresh = await loadDetail('r1@abc'), ignored = await loadDetail('r9@abc')
+          return [fresh, ignored, scoreRun('r1@abc').agents[0].report, __fetches.map(([u]) => u)]""")
+        self.assertEqual(out[:3], [True, False, "FULL REPORT"])
+        self.assertIn("/run.json?key=r1%40abc", out[3])
+
+    def test_a_poll_with_a_score_open_refreshes_its_card(self):
+        out = run_page(self.SERVE.format(board=json.dumps(self.BOARD)) + "; openKey = 'r1@abc'; await poll(); return __fetches.map(([u]) => u)")
+        self.assertTrue(any(u.startswith("/run.json") for u in out))
     def test_generated_alone_does_not_count_as_a_change(self):
         a, b = self.BOARD, {**self.BOARD, "generated": "later"}
         self.assertTrue(run_page(f"return boardSig({json.dumps(json.dumps(a))}) === boardSig({json.dumps(json.dumps(b))})"))
@@ -491,6 +507,63 @@ class RefreshTest(unittest.TestCase):
           await poll(); const during = $('score').innerHTML
           lastInteract -= 5000; await poll(); return [during, pendingScore, $('score').innerHTML.includes('CSV export')]""")
         self.assertEqual(out, ["MARK", False, True])
+
+    def test_a_failed_build_shows_the_server_error_and_the_board_age(self):
+        text = run_page(f"""active = {json.dumps(self.BOARD)}; Date.now = () => new Date(active.generated).getTime() + 45000
+          fetch = async () => ({{ ok: false, status: 500, text: async () => JSON.stringify({{ error: 'IndexError: list index out of range' }}) }})
+          await poll(); return $('status').textContent""")
+        self.assertIn("The board failed to build: IndexError: list index out of range.", text)
+        self.assertIn("Showing the board from 45 s ago.", text)
+
+    def test_a_slow_server_is_reported_as_busy(self):
+        text = run_page("""fetch = async () => { const e = new Error('slow'); e.name = 'TimeoutError'; throw e }
+          await poll(); return $('status').textContent""")
+        self.assertIn("busy and did not answer in 20 s", text)
+
+    def test_an_unreachable_server_shows_a_command_without_placeholders(self):
+        text = run_page("""fetch = async () => { throw new TypeError('Failed to fetch') }; await poll(); return $('status').textContent""")
+        self.assertIn("not answering", text)
+        self.assertNotIn("<", text)
+
+    def test_polls_back_off_while_failing_and_recover_at_once(self):
+        out = run_page(f"""const start = nextPollIn()
+          fetch = async () => ({{ ok: false, status: 500, text: async () => '{{}}' }})
+          await poll(); await poll(); const twice = nextPollIn()
+          for (let i = 0; i < 6; i++) await poll(); const capped = nextPollIn()
+          fetch = async () => ({{ ok: true, status: 200, text: async () => JSON.stringify({json.dumps(self.BOARD)}) }})
+          await poll(); return [start, twice, capped, nextPollIn()]""")
+        self.assertEqual(out, [3000, 12000, 30000, 3000])
+
+    def test_only_one_poll_is_in_flight(self):
+        out = run_page("""const before = __fetches.length
+          const a = pollOnce(), b = pollOnce(); return [a === b, __fetches.length - before]""")
+        self.assertEqual(out, [True, 1])  # two calls while a poll is waiting: one request
+
+    def test_board_requests_carry_a_timeout(self):
+        sent = run_page(self.SERVE.format(board=json.dumps(self.BOARD)) + "; await poll(); return __fetches.filter(([u]) => u.includes('board.json')).map(([, i]) => !!i.signal)")
+        self.assertTrue(sent)
+        self.assertTrue(all(sent))
+
+    def test_a_hidden_tab_stops_polling_until_shown(self):
+        out = run_page(self.SERVE.format(board=json.dumps(self.BOARD)) + """
+          await polling; document.hidden = true; const before = __fetches.length
+          await loop(); const hidden = __fetches.length - before
+          document.hidden = false; document.__fire('visibilitychange'); await polling
+          clearTimeout(timer); return [hidden, parked, __fetches.length - before > 0]""")
+        self.assertEqual(out, [0, False, True])
+
+    def test_the_page_never_repeats_a_timer(self):
+        self.assertNotIn("setInterval(", page_script())
+
+    def test_unreadable_records_are_shown_with_their_error(self):
+        bad = {"id": "codex-bad", "provider": "chatgpt", "model": None, "task": "-", "role": "agent", "kind": "other",
+               "status": "unreadable", "error": "AttributeError: 'list' object has no attribute 'get'", "started": None, "ended": None,
+               "tokens": {"input": 0, "cached": 0, "output": 0, "reasoning": 0}, "cost_usd": 0, "acts": [], "context": None}
+        board = sample_board([sample_run(agents=[bad]), sample_run(key="r2@abc", id="r2", title="Broken", error="TypeError: 'int' object is not iterable")])
+        out = run_page(f"""active = {json.dumps(board)}; renderProgramme(); const prog = $('prog').innerHTML
+          openKey = 'r1@abc'; openAgent = 'codex-bad'; renderScore({{ force: true }})
+          return [prog.includes('could not be read: TypeError'), $('score').innerHTML.includes('could not read this record: AttributeError')]""")
+        self.assertEqual(out, [True, True])
 
     def test_a_403_asks_for_a_reload(self):
         text = run_page("""fetch = async () => ({ ok: false, status: 403, text: async () => 'This page is out of date — reload it.' })
@@ -712,7 +785,7 @@ class OpenChatPageTest(unittest.TestCase):
 
     def test_it_posts_only_the_key_and_disables_the_button_meanwhile(self):
         out = run_page("const b = { dataset: { openChat: 'r1@abc' }, disabled: false, textContent: 'open chat' }; openChat(b); return [__fetches.filter(([u]) => u === '/open-chat'), b.disabled]")
-        self.assertEqual(out[0], [["/open-chat", {"method": "POST", "headers": {"Content-Type": "application/json", "X-Chief-Dashboard": "1"}, "body": '{"key":"r1@abc"}'}]])
+        self.assertEqual(out[0], [["/open-chat", {"method": "POST", "headers": {"Content-Type": "application/json", "X-Chief-Dashboard": "1", "X-Chief-Token": ""}, "body": '{"key":"r1@abc"}'}]])
         self.assertTrue(out[1])
 
     def test_a_redraw_during_the_request_keeps_the_button_disabled(self):
@@ -863,7 +936,7 @@ class CacheBadgeTest(unittest.TestCase):
         self.assertEqual(out, ["cache hot · 60m left", "cache hot · 30m left", 1])
 
     def test_the_badge_adds_no_timer(self):
-        self.assertEqual(PAGE.read_text().count("setInterval("), 1)
+        self.assertEqual(PAGE.read_text().count("setInterval("), 0)
         self.assertNotIn("setTimeout(", PAGE.read_text().split("function tickCache")[1].split("\nfunction ")[0])
 
 
@@ -1096,7 +1169,7 @@ const titles = () => __row.children.map((c) => c.querySelector('h3').textContent
             self.assertEqual(out["again"][key], out["first"][key], key)
         self.assertEqual(out["afterPoll"]["timers"], out["again"]["timers"])
         self.assertEqual(out["renders"], 1)  # one stage tick per poll
-        self.assertEqual(out["afterPoll"]["interval"], 1)  # the page's own poll timer, and nothing else repeating
+        self.assertEqual(out["afterPoll"]["interval"], 0)  # nothing repeats: the poll loop schedules one poll at a time
         self.assertEqual(out["afterPoll"]["raf"], 0)
 
     def test_every_timer_the_stage_sets_is_tracked_so_it_can_be_stopped(self):
@@ -1282,7 +1355,7 @@ class StageTest(unittest.TestCase):
         self.assertIn('id="stage-row"', html)
         render = html.split("function renderStage")[1].split("\nfunction ")[0]
         self.assertNotIn("stage-row", render)
-        self.assertEqual(html.count("setInterval("), 1)
+        self.assertEqual(html.count("setInterval("), 0)
         flip = html.split("function flip")[1].split("\n  function ")[0]
         self.assertIn("translateX", flip)
         self.assertNotIn("scaleX", flip)
@@ -1343,3 +1416,73 @@ class ArchiveButtonTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ArchiveSearchTest(unittest.TestCase):
+    def archived_board(self, titles, total):
+        board = sample_board([sample_run(key=f"r{i}@abc", title=t, archived=True, phase="done") for i, t in enumerate(titles)])
+        return {**board, "total": total}
+
+    def test_the_search_field_is_drawn_once_and_the_grid_under_it_is_redrawn(self):
+        first, second = self.archived_board(["Alpha"], 30), self.archived_board(["Beta"], 30)
+        out = run_page(f"""view = 'archived'; active = archived = {json.dumps(first)}; renderProgramme()
+          const prog = $('prog').innerHTML
+          archived = {json.dumps(second)}; renderProgramme()
+          return [prog, $('prog').innerHTML === prog, $('archive-grid').innerHTML, $('archive-count').textContent, $('archive-more-row').innerHTML]""")
+        self.assertIn('id="archive-q"', out[0])
+        self.assertTrue(out[1], "a poll never redraws the search field")
+        self.assertIn("Beta", out[2])
+        self.assertEqual(out[3], "showing 1 of 30")
+        self.assertIn("show 24 more", out[4])
+        self.assertIn("29 left", out[4])
+
+    def test_the_archive_request_carries_the_query_the_page_and_the_checkout(self):
+        url = run_page("archiveQuery = 'rate limit'; archiveShown = 48; filter = '/w/shop'; return archiveUrl()")
+        self.assertEqual(url, "/board.json?view=archived&limit=48&q=rate%20limit&repo=%2Fw%2Fshop")
+
+    def test_a_search_with_no_match_says_so(self):
+        html = run_page(f"view = 'archived'; archiveQuery = 'zzz'; active = archived = {json.dumps(self.archived_board([], 0))}; renderProgramme(); return $('prog').innerHTML")
+        self.assertIn("No archived run matches", html)
+        self.assertIn("0 of 0 matching", html)
+
+    def test_archived_cards_show_their_date(self):
+        html = run_page(f"return card({json.dumps(sample_run(archived=True, started='2026-12-18T12:00:00Z'))})")
+        self.assertIn("18 Dec · ", html)
+
+
+class PanelsPageTest(unittest.TestCase):
+    def test_running_panels_are_linked_in_a_new_tab_and_only_local_ones(self):
+        panels = [{"app": "memory", "name": "Memory", "version": "0.4", "url": "http://127.0.0.1:8080/"},
+                  {"app": "evil", "name": "Evil", "version": "", "url": "https://evil.example/"}]
+        html = run_page(f"fetch = async () => ({{ ok: true, status: 200, text: async () => JSON.stringify({json.dumps(panels)}) }}); await refreshPanels(); return $('panels').innerHTML")
+        self.assertIn('href="http://127.0.0.1:8080/"', html)
+        self.assertIn('target="_blank" rel="noopener"', html)
+        self.assertIn("Memory", html)
+        self.assertNotIn("evil", html)
+
+    def test_no_panels_or_no_server_shows_nothing(self):
+        html = run_page("fetch = async () => { throw new TypeError('Failed to fetch') }; await refreshPanels(); return $('panels').innerHTML")
+        self.assertEqual(html, "")
+
+
+class ContextViewTest(unittest.TestCase):
+    RUN_CONTEXT = {"agents": 2, "codex_agents": 1, "first_avg": 36_000, "first_total": 72_000, "last_total": 280_000, "peak": 151_000,
+                   "parts": {"system": 19_000, "instructions": 12_000, "skills": 0, "tool_listings": 30_000, "hooks": 400,
+                             "other": 0, "tool_outputs": 176_000, "unattributed": 30_000},
+                   "by_tool": [["Bash", 82_000], ["Read", 66_000]]}
+
+    def test_the_run_shows_every_agents_parts_added_up(self):
+        html = run_page(f"return runContext({{ context: {json.dumps(self.RUN_CONTEXT)} }})")
+        for text in ("2 Claude agents", "72k", "280k", "151k", "WHAT FILLED IT", "tool output", "176k", "not attributed",
+                     "Bash", "82k", "1 ChatGPT agent not counted"):
+            self.assertIn(text, html)
+        self.assertNotIn("skills", html, "a part with nothing in it is left out")
+
+    def test_a_player_shows_its_own_context_and_codex_says_why_it_has_none(self):
+        agent = {"provider": "claude", "context": {"first": 38_000, "last": 142_000, "peak": 151_000},
+                 "context_parts": {"system": 9_500, "tool_outputs": 88_000, "by_tool": {"Bash": 41_000}}}
+        out = run_page(f"return [agentContext({json.dumps(agent)}), agentContext({{ provider: 'chatgpt' }})]")
+        for text in ("38k", "142k", "151k", "9.5k", "88k", "Bash", "41k", "measured", "est."):
+            self.assertIn(text, out[0])
+        self.assertIn("Codex does not report context per call", out[1])
+
