@@ -17,6 +17,7 @@ import time
 import unittest
 import unittest.mock
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -380,9 +381,32 @@ class BoardTest(Workspace):
         self.codex_record(run, "build-2")
         card = next(item for item in self.board()["runs"] if item["id"] == run.name)
         worker = next(a for a in card["agents"] if a["id"] == "claude-c1")
-        self.assertEqual(worker["context"], {"last": 30_010, "peak": 52_100})
+        self.assertEqual(worker["context"], {"first": 52_100, "last": 30_010, "peak": 52_100})
         self.assertIsNone(next(a for a in card["agents"] if a["provider"] == "chatgpt")["context"])
         self.assertNotIn("context", worker["tokens"])
+
+    def test_what_filled_the_context_is_estimated_by_part_and_tool(self):
+        run = self.start(title="X")
+        first = {"input_tokens": 0, "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 3_000}
+        self.transcript("c1", f"Run: {run}   Task: 1   Role: implement", [("claude-sonnet-5-5", first), ("claude-sonnet-5-5", BARE)])
+        path = self.projects / "agent-c1.jsonl"
+        lines = [json.loads(line) for line in path.read_text().splitlines()]
+        at = lines[0]["timestamp"]
+        attach = lambda kind, **fields: {"type": "attachment", "timestamp": at, "attachment": {"type": kind, **fields}}
+        lines[1:1] = [attach("instructions", content="x" * 4_000), attach("skill_listing", content="s" * 800),
+                      attach("hook_additional_context", content="h" * 400), attach("prompt_snapshot", content="p" * 99_999)]
+        lines[-2]["message"]["content"].append({"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}})
+        lines.insert(-1, {"type": "user", "timestamp": at, "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "o" * 2_000}, {"type": "tool_result", "tool_use_id": "t9", "content": "q" * 400}]}})
+        path.write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+        card = next(item for item in self.board()["runs"] if item["id"] == run.name)
+        parts = next(a for a in card["agents"] if a["id"] == "claude-c1")["context_parts"]
+        self.assertEqual({key: parts[key] for key in ("instructions", "skills", "hooks", "tool_listings")},
+                         {"instructions": 1_000, "skills": 200, "hooks": 100, "tool_listings": 0})
+        self.assertEqual((parts["tool_outputs"], parts["by_tool"]), (600, {"Bash": 500, "other": 100}))
+        self.assertEqual(parts["system"], 3_000 - 1_300)  # the first call less what was added before it
+        self.assertEqual(card["context"]["first_total"], 3_000)
+        self.assertEqual(card["context"]["top_tools"], [["Bash", 500], ["other", 100]])
 
     def test_cache_writes_and_reads_use_their_own_prices(self):
         usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 1_000_000,
@@ -873,6 +897,168 @@ class PruneStoreTest(Workspace):
         self.assertGreater(store.prune.call_args[0][0], (time.time() - chief.PRUNE_MARGIN_SECONDS - 60) * 1e9)
 
 
+class DashboardLifecycleTest(Workspace):
+    """Phase 3: the running record, status and stop, stale code, read-only mode and the connection cap."""
+
+    def serve(self, *extra, script=SCRIPT):
+        port = free_port()
+        server = subprocess.Popen([sys.executable, "-B", str(script), "serve", "--port", str(port), "--refresh-usage", "0", *extra],
+                                  cwd=self.repo, env={k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_SESSION_ID"}
+                                  | {"CLAUDE_CONFIG_DIR": str(self.config)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(server.wait)
+        self.addCleanup(lambda: server.poll() is None and server.terminate())
+        deadline = time.time() + 8
+        while chief.dashboard_health(port) is None and time.time() < deadline:
+            time.sleep(0.05)
+        return server, port
+
+    def test_status_reports_the_dashboard_and_stop_stops_it_and_removes_its_record(self):
+        server, port = self.serve()
+        record_path = Path(os.environ["CHIEF_HOME"]) / "dashboard.json"
+        record = json.loads(record_path.read_text())
+        self.assertEqual((record["pid"], record["port"]), (server.pid, port))
+        self.assertEqual(os.stat(record_path).st_mode & 0o777, 0o600)
+        status = chief.dashboard_status(port)
+        self.assertEqual((status["running"], status["current"], status["pid"], status["stale"]), (True, True, server.pid, False))
+        self.assertIsInstance(status["uptime_s"], int)
+        self.assertTrue(chief.stop_dashboard(port)["stopped"])
+        server.wait(timeout=10)
+        self.assertFalse(record_path.exists())
+        self.assertFalse(chief.dashboard_status(port)["running"])
+        self.assertEqual(chief.stop_dashboard(port), {"stopped": False, "detail": f"no chief dashboard on port {port}"})
+
+    def test_a_record_whose_process_is_gone_is_ignored(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        port = free_port()
+        chief.write_private_json(chief.dashboard_record_path(), {"pid": gone.pid, "port": port})
+        status = chief.dashboard_status(port)
+        self.assertFalse(status["running"])
+        self.assertIn("stale", status["detail"])
+
+    def test_a_dashboard_whose_code_changed_says_so_and_is_not_current(self):
+        copy = Path(self.folder.name) / "plugin" / "skills"
+        shutil.copytree(SCRIPT.parent.parent.parent, copy, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        script = copy / "chief" / "scripts" / "chief-run.py"
+        _, port = self.serve(script=script)
+        self.assertTrue(chief.dashboard_running(port))
+        stamp = time.time() + 5
+        os.utime(script, (stamp, stamp))
+        deadline = time.time() + 15
+        while not (chief.dashboard_health(port) or {}).get("stale") and time.time() < deadline:
+            time.sleep(0.5)
+        self.assertTrue(chief.dashboard_health(port)["stale"])
+        self.assertFalse(chief.dashboard_running(port), "the next chief run replaces it")
+
+    def test_a_read_only_dashboard_refuses_writes(self):
+        run = self.start(title="X")
+        _, port = self.serve("--read-only")
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as response:
+            page = response.read().decode()
+        self.assertIn("const READ_ONLY = true", page)
+        token = re.search(r'const TOKEN = "([^"]*)"', page).group(1)
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/archive", data=json.dumps({"keys": [run.name]}).encode(), method="POST",
+                                         headers={"Content-Type": "application/json", "X-Chief-Dashboard": "1", "X-Chief-Token": token})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        with caught.exception as error:
+            self.assertEqual(error.code, 403)
+            self.assertIn("read-only", error.read().decode())
+        self.assertTrue(chief.dashboard_status(port)["read_only"])
+
+
+class PanelsTest(Workspace):
+    """Phase 4: panels running beside the dashboard find each other through ~/.chief/panels."""
+
+    def panel(self, app="memory", mode=0o600, **fields):
+        folder = Path(chief.panels_dir())
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{app}.json"
+        path.write_text(json.dumps({"app": app, "name": "Memory", "version": "0.4", "url": "http://127.0.0.1:8080/", "pid": os.getpid(), **fields}))
+        os.chmod(path, mode)
+        return path
+
+    def test_only_live_local_panels_this_user_alone_can_write_are_listed(self):
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        self.panel()
+        self.panel("shared", mode=0o666)
+        self.panel("dead", pid=gone.pid)
+        self.panel("remote", url="http://evil.example/")
+        self.panel("bad-open", open="rm -rf /")
+        self.panel("chief-dashboard")
+        self.assertEqual([panel["app"] for panel in chief.read_panels()], ["memory"])
+
+    def test_opening_a_panel_runs_its_command_and_returns_the_local_link_it_prints(self):
+        self.panel(open=[sys.executable, "-c", "print('Panel ready: http://127.0.0.1:8080/?login=abc123')"])
+        self.assertEqual(chief.open_panel("memory"), (200, {"url": "http://127.0.0.1:8080/?login=abc123"}))
+        self.panel(open=[sys.executable, "-c", "print('see https://evil.example/login')"])
+        self.assertEqual(chief.open_panel("memory")[0], 502)
+        self.panel()
+        self.assertEqual(chief.open_panel("memory"), (200, {"url": "http://127.0.0.1:8080/"}))
+        self.assertEqual(chief.open_panel("nope")[0], 404)
+
+    def test_the_dashboard_announces_itself_and_lists_the_others(self):
+        self.panel()
+        port = free_port()
+        server = subprocess.Popen([sys.executable, "-B", str(SCRIPT), "serve", "--port", str(port), "--refresh-usage", "0"],
+                                  cwd=self.repo, env=dict(os.environ) | {"CLAUDE_CONFIG_DIR": str(self.config)},
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(server.wait)
+        self.addCleanup(lambda: server.poll() is None and server.terminate())
+        deadline = time.time() + 8
+        while chief.dashboard_health(port) is None and time.time() < deadline:
+            time.sleep(0.05)
+        own = json.loads((Path(chief.panels_dir()) / "chief-dashboard.json").read_text())
+        self.assertEqual((own["pid"], own["url"]), (server.pid, f"http://127.0.0.1:{port}/"))
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/panels.json", headers={"X-Chief-Dashboard": "1"})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            self.assertEqual(json.loads(response.read()), [{"app": "memory", "name": "Memory", "version": "0.4", "url": "http://127.0.0.1:8080/"}])
+        server.terminate()
+        server.wait(timeout=10)
+        self.assertFalse((Path(chief.panels_dir()) / "chief-dashboard.json").exists())
+
+
+class ConnectionCapTest(unittest.TestCase):
+    def test_connections_past_the_cap_are_closed_at_once(self):
+        release = threading.Event()
+
+        class Slow(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                release.wait(10)
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+        with unittest.mock.patch.object(chief, "MAX_CONNECTIONS", 2):
+            server = chief.DashboardServer(("127.0.0.1", 0), Slow)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            port = server.server_address[1]
+            held = [socket.create_connection(("127.0.0.1", port)) for _ in range(2)]
+            for connection in held:
+                connection.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            time.sleep(0.3)
+            extra = socket.create_connection(("127.0.0.1", port))
+            extra.settimeout(3)
+            extra.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            try:
+                answer = extra.recv(100)
+            except ConnectionResetError:  # closed with our request unread: a reset, which is a close too
+                answer = b""
+            self.assertEqual(answer, b"", "closed without an answer")
+            extra.close()
+            release.set()
+            for connection in held:
+                connection.settimeout(5)
+                self.assertIn(b"204", connection.recv(100))
+                connection.close()
+            time.sleep(0.2)
+            self.assertEqual(server.open_connections, 0)
+
+
 class CollectorTest(unittest.TestCase):
     """The board is built in the background; a request serves the last build (#17, #24)."""
 
@@ -891,7 +1077,7 @@ class CollectorTest(unittest.TestCase):
 
     def test_the_etag_ignores_the_timestamp(self):
         stamps = iter(["a", "b"])
-        collector = self.collector(lambda view: {"generated": next(stamps), "runs": [1]})
+        collector = self.collector(lambda view: {"generated": next(stamps), "runs": [{"key": "k", "agents": []}]})
         first = collector.get("active", wait=5)["etag"]
         collector.kick(wait=5)
         self.assertEqual(collector.get("active")["etag"], first)
@@ -1799,9 +1985,15 @@ class DashboardServerTest(Workspace):
         while chief.port_free(self.port) and time.time() < deadline:
             time.sleep(0.05)
 
+    def token(self):
+        """The write token in the page this server serves."""
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/", timeout=10) as response:
+            return re.search(r'const TOKEN = "([^"]*)"', response.read().decode()).group(1)
+
     def post(self, body, header=True):
         request = urllib.request.Request(f"http://127.0.0.1:{self.port}/archive", data=json.dumps(body).encode(), method="POST",
-                                         headers={"Content-Type": "application/json", **({"X-Chief-Dashboard": "1"} if header else {})})
+                                         headers={"Content-Type": "application/json", "X-Chief-Token": self.token(),
+                                                  **({"X-Chief-Dashboard": "1"} if header else {})})
         try:
             with urllib.request.urlopen(request, timeout=10) as response:
                 return response.status, json.loads(response.read())
@@ -1830,6 +2022,43 @@ class DashboardServerTest(Workspace):
             urllib.request.urlopen(urllib.request.Request(request.full_url, headers={**self.OK, "If-None-Match": etag}), timeout=20)
         with caught.exception as error:
             self.assertEqual(error.code, 304)
+
+    def eventually(self, path, check, timeout=15):
+        """The JSON at path once check(data) holds; the collector rebuilds every few seconds."""
+        deadline = time.time() + timeout
+        while True:
+            status, text = self.get(path, self.OK)
+            data = json.loads(text) if status == 200 else None
+            if data is not None and check(data):
+                return data
+            if time.time() > deadline:
+                self.fail(f"{path} never matched: {status} {text[:300]}")
+            time.sleep(0.3)
+
+    def test_the_index_keeps_little_per_agent_and_run_json_has_the_whole_card(self):
+        run = self.start(title="X")
+        self.transcript("a1", f"Run: {run}   Task: 1   Role: implement", [("claude-sonnet-5-5", {"input_tokens": 1, "output_tokens": 1})])
+        key = chief.run_key(str(self.repo.resolve()), run.name)
+        board = self.eventually("/board.json", lambda data: any(card["agents"] for card in data["runs"]))
+        agent = next(card for card in board["runs"] if card["key"] == key)["agents"][0]
+        self.assertLessEqual(set(agent), set(chief.INDEX_AGENT_KEYS))
+        status, text = self.get(f"/run.json?key={urllib.parse.quote(key)}", self.OK)
+        self.assertEqual(status, 200)
+        full = json.loads(text)["agents"][0]
+        self.assertIn("DONE from a1", full["report"])
+        self.assertTrue(full["has_transcript"])
+        self.assertFalse([name for name in full if name.startswith("_")])
+        self.assertEqual(self.get("/run.json?key=nope", self.OK)[0], 404)
+        self.assertEqual(self.get(f"/run.json?key={urllib.parse.quote(key)}")[0], 403)
+
+    def test_the_archive_is_searched_and_paged_on_the_server(self):
+        runs = [self.start(title=title) for title in ("Rate limits for checkout", "Docs typo", "Checkout retries")]
+        chief.archive_runs(str(self.repo), [run.name for run in runs])
+        found = self.eventually("/board.json?view=archived&q=checkout&limit=1", lambda data: data["total"] == 2)
+        self.assertEqual(len(found["runs"]), 1)
+        rest = self.eventually("/board.json?view=archived&q=checkout&limit=1&offset=1", lambda data: data["total"] == 2)
+        self.assertEqual({found["runs"][0]["title"], rest["runs"][0]["title"]}, {"Rate limits for checkout", "Checkout retries"})
+        self.assertEqual(self.get("/board.json?view=archived&limit=x", self.OK)[0], 400)
 
     def test_transcript_is_served_only_for_known_agents(self):
         run = self.start(title="X")
@@ -1924,8 +2153,9 @@ class DashboardServerTest(Workspace):
                 error.close()
                 return error.code
 
-        js = {"Content-Type": "application/json", "X-Chief-Dashboard": "1"}
+        js = {"Content-Type": "application/json", "X-Chief-Dashboard": "1", "X-Chief-Token": self.token()}
         for path in ("/open-chat", "/archive"):
+            self.assertEqual(post(path, {"key": key}, **{**js, "X-Chief-Token": "from-another-start"}), 403)
             self.assertEqual(post(path, {"key": key}, **js, Host="evil.example:80"), 403)
             self.assertEqual(post(path, {"key": key}, **js, Origin="http://evil.example"), 403)
         self.assertEqual(post("/open-chat", {"key": key}, **{"Content-Type": "application/json"}), 403)
@@ -1939,7 +2169,7 @@ class DashboardServerTest(Workspace):
         state = json.loads((run / "run.json").read_text())
         (run / "run.json").write_text(json.dumps({**state, "phases": 5}))  # valid JSON the card code cannot read
         request = urllib.request.Request(f"http://127.0.0.1:{self.port}/open-chat", data=json.dumps({"key": key}).encode(), method="POST",
-                                         headers={"Content-Type": "application/json", "X-Chief-Dashboard": "1"})
+                                         headers={"Content-Type": "application/json", "X-Chief-Dashboard": "1", "X-Chief-Token": self.token()})
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(request, timeout=10)
         with caught.exception as error:

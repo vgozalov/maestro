@@ -45,29 +45,31 @@ Left out: their 30-minute idle exit, their style and Turkish text, maestro's reb
 ## Phase 2: the store (#23, #17, #18)
 
 8. `skills/chief/scripts/dashboard_store.py`, loaded by `chief-run.py`. SQLite at `~/.chief/dashboard.sqlite3` (0600, folder 0700), WAL mode, incremental auto-vacuum, schema version in `meta`. Transcript tables are derived data: a schema change drops and rebuilds them, while `meta` and `cards` are kept.
-   - `files(path, size, mtime_ns, ino, offset, lines, checksum, version, head_ok, head, last_text, ours, custom_title, ai_title, cwd, kept)`: one row per transcript. `offset` is how far it was read; `checksum` covers the 256 bytes before it, so a rewritten file is read again from the start. `version` drives an optimistic check, so two processes that write the same file's rows do not mix them.
-   - `records(path, line, ts, at, side, kind, key, msg, msg_id, model, usage, input, output, cache_read, cache_create, write_1h, write_5m, stop, acts)`: one row per transcript line that counts. Token columns are NUMERIC so counts stay integers. Sums are computed from rows on each build, so a chief session's time window, and each message id counted once across resumed sessions, give the same totals as parsing the file.
-   - `mentions(path, kind, text)`: run ids and run-folder paths that a main session names, used to find the chief session of a run that recorded none. Only a chief's own sessions (those that ran `chief-run.py`) keep records and mentions. Any other chat keeps only its offset, and is read again from the start once it becomes a chief's.
+   - `files(id, path, size, mtime_ns, ino, offset, lines, checksum, version, head_ok, head, last_text, ours, custom_title, ai_title, cwd, kept)`: one row per transcript. `offset` is how far it was read; `checksum` covers the 256 bytes before it, so a rewritten file is read again from the start. `version` drives an optimistic check, so two processes that write the same file's rows do not mix them.
+   - Every other transcript table is keyed by the file's `id`, not its path, which halves the store (136 MB for 56 live runs and 2,140 agents, context rows included).
+   - `records(file, line, ts, at, side, kind, key, msg, msg_id, model, usage, input, output, cache_read, cache_create, write_1h, write_5m, stop, acts)`: one row per transcript line that counts. Token columns are NUMERIC so counts stay integers. Sums are computed from rows on each build, so a chief session's time window, and each message id counted once across resumed sessions, give the same totals as parsing the file.
+   - `mentions(file, kind, text)`: run ids and run-folder paths that a main session names, used to find the chief session of a run that recorded none. Only a chief's own sessions (those that ran `chief-run.py`) keep records and mentions. Any other chat keeps only its offset, and is read again from the start once it becomes a chief's.
    - `codex_logs(path, size, mtime_ns, data)`: the last actions from each Codex event log, read from its last 2 MiB.
    - `cards(key, card, saved_at, digest)`: every run's last good card, written only when it changes.
 9. A collector thread rebuilds the active board every 3 s, and the archived board only while a page has asked for it in the last 2 minutes. A request serves the last build and never parses a transcript. It answers 503 before the first build and 500 when there is none and the build fails. Once a board exists, a failing build serves the last good board with `X-Board-Error`. The active board is saved to `meta` at most once a minute, so a restarted server answers at once.
 10. Each board carries an `ETag` over everything but its timestamp. The page sends `If-None-Match` and gets `304` when nothing changed.
 11. Archive takes the run's totals from its saved card and returns once the next build is done (#18). The archived view reads saved cards and never touches transcripts, so it works after they are deleted. A run whose folder or registry entry is gone stays in the archive, marked `gone`.
 12. Once an hour the store forgets transcripts last written a day or more before the oldest live run started, and transcripts that no longer exist. If a run comes back, its files are read again.
-13. Deferred to a follow-up: splitting `/board.json` into an index plus `/run.json?key=` (#16), and search and paging over archived runs.
+13. `/board.json` keeps only `INDEX_AGENT_KEYS` per agent (what the cards and the stage read). `/run.json?key=` serves the open run's whole card from the last build, else from the store, with its own ETag (#16). `/board.json` takes `q`, `limit` and `offset` and answers with `total`, cut from the last build. The page loads the open run's card on open and on each poll while it is open, and parses each board once.
 
-## Phase 3: lifecycle and safety
+## Phase 3: lifecycle and safety (built)
 
-14. `chief-run.py dashboard status` (pid, port, version, uptime, last build, store size, runs) and `dashboard stop`. `~/.chief/dashboard.json` records pid, port, version and start time (0600). A stale record whose process is gone is ignored, never acted on.
-15. Request deadline of 10 s for reading a request; at most 32 open connections, extra ones closed at once.
-16. The server checks its own script's mtime on each request; once updated it answers `/health` with its old version so the next chief run replaces it, and exits when idle.
-17. `--read-only` serve flag: no archive or open-chat actions.
-18. Writes (`/archive`, open chat) carry a per-page CSRF token in addition to the existing header check. Run links the chief prints keep working: GETs keep today's Host and header checks.
+14. `chief-run.py dashboard status` (pid, version, uptime, runs, last build, store size, stale, read-only) and `dashboard stop`. `~/.chief/dashboard.json` records pid, port, version, start time and script (0600) while the server runs. A record whose process is gone is reported as stale and ignored, never acted on; stop acts only on the process that answers `/health`, or a `chief-run.py serve` that holds the port.
+15. Each connection gets 10 s of socket inactivity; at most 32 connections are served at once and extra ones are closed at once.
+16. `/health` reports `stale` once the server's script, page or store module changed on disk. A stale dashboard is not current: the next chief run replaces it. It exits after 10 minutes with no page request.
+17. `serve --read-only` (or `CHIEF_DASHBOARD_READ_ONLY=1` for the automatic start) refuses every write.
+18. Every write carries `X-Chief-Token`, a per-process token injected into the page. A page served before a restart is refused with "This page is out of date — reload it." GETs keep the Host and header checks, so the run links the chief prints keep working.
 
 ## Phase 4: working beside the memory panel
 
-19. Discovery: each local panel writes `~/.chief/panels/<app>.json` with `app`, `version`, `url`, `pid` and `open` (the command that mints a login link). The dashboard reads the folder and shows a Memory link when the memory panel is running; following it runs the panel's `open` command on the server and redirects to the link it returns. The memory port (PR #20) writes the same file. Mockup first.
-20. Context view: per run, the context that tool outputs, hooks and startup files add, measured and estimated values labelled. Feeds #27 and #28. Mockup first.
+19. Discovery (server built): each local panel writes `~/.chief/panels/<app>.json` with `app`, `name`, `version`, a local `url`, `pid` and optionally `open` (an argument list that prints a login link). A file counts only if this user owns it, it is not group- or world-writable, its process is alive and its url is on 127.0.0.1 or localhost. The dashboard announces itself as `chief-dashboard.json`, lists the others at `/panels.json`, and `POST /panel-open {"app"}` runs the panel's `open` command (no shell, 15 s) and returns the first local link it prints. The memory port (PR #20) writes the same file. The header link waits on the mockup.
+20. Context data (built): the store keeps what each transcript line adds to the context (attachments by part, tool outputs by tool). Each Claude agent has `context.first` (measured) and `context_parts`: instructions, skills, tool listings, hooks, other and tool outputs with a per-tool split, estimated at 4 characters a token, plus `system`, the measured first call less the parts added before it. Each card has `context`: agents measured, first-call average and total, tool output, hooks and the top tools. Feeds #27 and #28. The view waits on the mockup.
+21. Page parts waiting on mockup approval: the archive search field and "show more", the Memory link and read-only badge, and the context view.
 
 ## Tests
 

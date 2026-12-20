@@ -494,6 +494,9 @@ let sessionTotals = {}
 let lastActive = '', lastArchived = ''
 let pointerDown = false, pointerDownAt = 0, lastInteract = 0, pendingScore = false, lastScoreSig = ''
 const DASH_HEADERS = { 'X-Chief-Dashboard': '1' }
+const TOKEN = /*TOKEN*/""  // this server's write token; a page from before a restart is refused and asked to reload
+const READ_ONLY = /*READONLY*/false
+const POST_HEADERS = { 'Content-Type': 'application/json', 'X-Chief-Dashboard': '1', 'X-Chief-Token': TOKEN }
 
 const $ = (id) => document.getElementById(id)
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
@@ -1172,7 +1175,7 @@ async function openChat(button) {
   button.disabled = true
   let text, ok = false
   try {
-    const res = await fetch('/open-chat', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Chief-Dashboard': '1' }, body: JSON.stringify({ key }) })
+    const res = await fetch('/open-chat', { method: 'POST', headers: POST_HEADERS, body: JSON.stringify({ key }) })
     const err = res.ok ? '' : await chatError(res)
     ok = res.ok
     text = ok ? 'Opened the chief chat in Terminal.'
@@ -1302,8 +1305,26 @@ function selectionInScore() {
   return sel.rangeCount > 0 && !sel.isCollapsed && $('score').contains(sel.getRangeAt(0).commonAncestorContainer)
 }
 function userBusy() { return (pointerDown && Date.now() - pointerDownAt < 10000) ||Date.now() - lastInteract < 2000 || selectionInScore() }
+/* The board's index keeps a few fields per agent; the open run's whole card comes from /run.json. */
+const details = {}, detailTags = {}
+function scoreRun(key) {
+  const base = allRuns().find((x) => x.key === key)
+  const full = base && details[key]
+  return full ? { ...base, agents: full.agents } : base
+}
+/* Fetches the open run's whole card; true when a new one arrived. A reply that is not this run's card is ignored. */
+async function loadDetail(key) {
+  try {
+    const res = await fetchBoard('/run.json?key=' + encodeURIComponent(key), details[key] && detailTags[key])
+    if (res.status === 304 || res.status === 403) return false
+    const data = JSON.parse(await res.text())
+    if (!data || data.key !== key || !Array.isArray(data.agents)) return false
+    details[key] = data; detailTags[key] = etagOf(res)
+    return true
+  } catch { return false }  // the index's agents stay on screen; the next poll tries again
+}
 function renderScore({ force = false } = {}) {
-  const r = allRuns().find((x) => x.key === openKey)
+  const r = scoreRun(openKey)
   if (!r) return closeScore()
   if (!force) {
     if (JSON.stringify(r) === lastScoreSig) return
@@ -1399,7 +1420,11 @@ async function loadTranscript(key, agentId) {
     show(res.ok ? await res.text() : res.status === 403 ? STALE_PAGE : 'No transcript for this player.')
   } catch { show('The dashboard server stopped. The next chief run starts it again.') }
 }
-function openScore(key) { if (openKey !== key) { openAgent = null; openFile = null; openTranscript = null } openKey = key; $('score').hidden = false; $('curtain').hidden = false; renderScore({ force: true }); if ($('close')) $('close').focus() }
+function openScore(key) {
+  if (openKey !== key) { openAgent = null; openFile = null; openTranscript = null }
+  openKey = key; $('score').hidden = false; $('curtain').hidden = false; renderScore({ force: true }); if ($('close')) $('close').focus()
+  loadDetail(key).then((fresh) => { if (fresh && openKey === key && !openFile && !openTranscript) renderScore({ force: true }) })
+}
 function closeScore() { openKey = null; chatNote = null; $('score').hidden = true; $('curtain').hidden = true }
 
 /* ---------- archive ---------- */
@@ -1407,7 +1432,7 @@ async function archive(keys, restore) {
   $('status').textContent = `${restore ? 'Restoring' : 'Archiving'} ${keys.length} run${keys.length === 1 ? '' : 's'}…`
   let res
   try {
-    res = await fetch('/archive', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Chief-Dashboard': '1' }, body: JSON.stringify({ keys, archived: !restore }) })
+    res = await fetch('/archive', { method: 'POST', headers: POST_HEADERS, body: JSON.stringify({ keys, archived: !restore }) })
   } catch { $('status').textContent = `${restore ? 'Restoring' : 'Archiving'} failed: the dashboard server did not answer.`; return }
   if (!res.ok) { $('status').textContent = `${restore ? 'Restoring' : 'Archiving'} failed: ` + (await res.text()); return }
   lastActive = lastArchived = ''
@@ -1538,9 +1563,9 @@ async function poll() {
     let changed = false
     if (res.status === 304) active.generated = new Date().toISOString()  // unchanged, as of now
     else {
-      const text = await res.text()
-      etags.active = etagOf(res)
-      const sig = boardSig(text), data = JSON.parse(text)
+      const text = await res.text(), tag = etagOf(res)
+      etags.active = tag
+      const data = JSON.parse(text), sig = tag || boardSig(text)  // the ETag says whether it changed; no second parse
       changed = sig !== lastActive
       if (changed) { lastActive = sig; active = data }
       else { active.generated = data.generated; if (pendingScore) active = data }
@@ -1550,13 +1575,14 @@ async function poll() {
       if (res2.status === 403) { $('status').textContent = STALE_PAGE; return }
       if (res2.status === 304) archived.generated = new Date().toISOString()
       else {
-        const text2 = await res2.text()
-        etags.archived = etagOf(res2)
-        const sig2 = boardSig(text2), data2 = JSON.parse(text2)
+        const text2 = await res2.text(), tag2 = etagOf(res2)
+        etags.archived = tag2
+        const data2 = JSON.parse(text2), sig2 = tag2 || boardSig(text2)
         if (sig2 !== lastArchived) { lastArchived = sig2; archived = data2; changed = true }
         else { archived.generated = data2.generated; if (pendingScore) archived = data2 }
       }
     }
+    if (openKey) await loadDetail(openKey)  // the score's own redraw below notices a new card
     renderStatus()
     tickCache()  // before the early return below, so an unchanged board still gets fresh minutes
     if (!changed) stageTick()  // a changed board gets its tick from renderStage below

@@ -441,6 +441,22 @@ class RefreshTest(unittest.TestCase):
     BOARD = sample_board([sample_run()])
     SERVE = """fetch = async (url, init) => {{ __fetches.push([String(url), init || {{}}]); return {{ ok: true, text: async () => JSON.stringify({{ ...{board}, generated: String(Math.random()) }}) }} }}"""
 
+
+    def test_the_open_run_takes_its_agents_from_run_json(self):
+        index = sample_board([sample_run(key="r1@abc")])
+        full = {"key": "r1@abc", "agents": [{"id": "claude-w1", "kind": "implement", "role": "implement", "provider": "claude",
+                                             "model": "claude-sonnet-5-5", "status": "done", "report": "FULL REPORT"}]}
+        out = run_page(f"""active = {json.dumps(index)}
+          fetch = async (u, i) => {{ __fetches.push([String(u), i || {{}}]); return {{ ok: true, status: 200, headers: {{ get: () => null }},
+            text: async () => JSON.stringify(String(u).startsWith('/run.json') ? {json.dumps(full)} : {{ key: 'other', agents: [] }}) }} }}
+          const fresh = await loadDetail('r1@abc'), ignored = await loadDetail('r9@abc')
+          return [fresh, ignored, scoreRun('r1@abc').agents[0].report, __fetches.map(([u]) => u)]""")
+        self.assertEqual(out[:3], [True, False, "FULL REPORT"])
+        self.assertIn("/run.json?key=r1%40abc", out[3])
+
+    def test_a_poll_with_a_score_open_refreshes_its_card(self):
+        out = run_page(self.SERVE.format(board=json.dumps(self.BOARD)) + "; openKey = 'r1@abc'; await poll(); return __fetches.map(([u]) => u)")
+        self.assertTrue(any(u.startswith("/run.json") for u in out))
     def test_generated_alone_does_not_count_as_a_change(self):
         a, b = self.BOARD, {**self.BOARD, "generated": "later"}
         self.assertTrue(run_page(f"return boardSig({json.dumps(json.dumps(a))}) === boardSig({json.dumps(json.dumps(b))})"))
@@ -769,7 +785,7 @@ class OpenChatPageTest(unittest.TestCase):
 
     def test_it_posts_only_the_key_and_disables_the_button_meanwhile(self):
         out = run_page("const b = { dataset: { openChat: 'r1@abc' }, disabled: false, textContent: 'open chat' }; openChat(b); return [__fetches.filter(([u]) => u === '/open-chat'), b.disabled]")
-        self.assertEqual(out[0], [["/open-chat", {"method": "POST", "headers": {"Content-Type": "application/json", "X-Chief-Dashboard": "1"}, "body": '{"key":"r1@abc"}'}]])
+        self.assertEqual(out[0], [["/open-chat", {"method": "POST", "headers": {"Content-Type": "application/json", "X-Chief-Dashboard": "1", "X-Chief-Token": ""}, "body": '{"key":"r1@abc"}'}]])
         self.assertTrue(out[1])
 
     def test_a_redraw_during_the_request_keeps_the_button_disabled(self):
