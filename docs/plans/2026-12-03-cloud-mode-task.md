@@ -1,0 +1,20 @@
+# Cloud mode: Claude-only routing, committed run state, settings page
+
+Source: chat
+
+User's request, verbatim (2026-12-03, dictated):
+
+Yeah, I mean, like in the cloud, we can use only the cloud models, like the Opus or Sonnet. And Fable, we don't need like the ChatGPT in the cloud. Also for the plugin availability, I know like I need to install it. So the run state, the run folder progress, and the handoff MDs committed to the repo, that's fine. We can do that, like the moving forward, because anyways we need it even like we run the chief locally, we still need the progress and the handoff. To be committed to the repo. I don't see where we are storing them right now, because in the chief folder I see the runs, but I don't see the handoff or like the progress MD. User check. Yeah, we need to do like the cloud tolerant fallback. Yes, of course. But I'm pretty sure like the cloud, in the cloud, shows like usage somehow, so we can also get info for our sessions. Claude only setting. Yeah, maybe we can have this like a setting page I don't know where we can tuck it. But like we should have a setting page where user can configure like some settings, also like to connect the ChatGPT account. or other like the AI provider accounts. Also like the toggle on and off if it is like the only Claude model or not. I don't know if it is like the good to put it in the like the dashboard one, or is there any other way we can do it? Maybe during the install we can do that. And the Cloud installs can default to the Claude only.
+
+Earlier in the same session: "the main benefit is going to be to run the system without having computer or local session open. that way system can work in my absence as well".
+
+Context established in that session (verified against the Claude Code docs and maestro's scripts on 2026-12-03):
+- Target is a plain single-repo Claude Code cloud session (claude.ai/code, mobile, Desktop, `claude --cloud`), not Projects: repo hooks and permission rules do not apply in Project threads. The repo must be on GitHub and pushed.
+- Subagents with per-agent models work in cloud sessions; cloud sessions use the same plan limits.
+- Laptop-installed plugins are not available in the cloud; the user enables maestro on their claude.ai account themselves.
+- Today run state is lost with the cloud machine: .chief/runs/<id>/ (run.json, task.md, agents/) ignores itself; progress.md and handoff.md live in .parallel-build/<plan>/, also git-ignored and only created when building starts; pointers and cost transcripts are under the home directory. Pausing during planning has no handoff location at all.
+- check-account-usage.py reads Claude usage with `claude -p /usage --model haiku`; when that fails it returns "ask" and the chief pauses. A script-readable usage source in the cloud is undocumented and needs a trial.
+- No Claude-only switch exists (only the prose rule "the user's direction"); run-codex-job.py crashes when Codex is absent. CHIEF_DASHBOARD=off exists but the skill does not use it. The dashboard on 127.0.0.1 cannot be opened in the cloud.
+- Undocumented, to settle with a cloud trial first: whether plugin hooks run in the cloud, whether a chief waiting on background subagents counts as idle (the machine pauses after a few idle minutes; a reclaimed machine does not restore subagents), maximum session length, default permission mode and sandbox in the cloud.
+- Chief's recommendation to the user (not yet confirmed by them): a settings file is the source of truth (user-level, with a per-repo override, kept out of the pinned .maestro.json); setup asks at install and defaults to Claude-only when Codex is not installed or the session is a cloud session; the dashboard gets a Settings page as the local editor and status view (it can show whether each provider is connected and the command to connect, but cannot sign in for the user); per the user's standing rule a dashboard mockup comes before building.
+- This is a separate feature from run 20261203-0221 (factory defaults), whose plan is docs/plans/2026-12-03-factory-defaults.md.
