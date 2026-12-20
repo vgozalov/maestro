@@ -2,10 +2,11 @@
 """The tier, models, effort and agent type for one job, from its role: the routing table as code.
 
   pick-tier.py --role <role> --ceiling <your model> [--flags N] [--spec-cannot-tighten]
-               [--substantial] [--design-flaw] [--author-tier N]
+               [--substantial] [--design-flaw] [--author-tier N] [--tests-waived]
 
 Prints one line of JSON: tier, claude and chatgpt model, effort, agent (the Claude subagent type to
-spawn), why, and needs_higher_tier when the role's tier is above your ceiling (say so to the user,
+spawn), skills (absolute paths of the skill files the worker reads and follows before starting; the
+lean agents have no Skill tool, so the brief carries these paths), why, and needs_higher_tier when the role's tier is above your ceiling (say so to the user,
 never run it silently). Which role a job is, and how many of the five questions it flags, stay the
 orchestrator's judgement; everything after that is this table.
 
@@ -16,7 +17,9 @@ after tier 3 failed).
 import argparse
 import json
 import sys
+from pathlib import Path
 
+SKILLS_ROOT = Path(__file__).resolve().parents[2]
 MODELS = {
     1: ("haiku", "gpt-6-luna"),
     2: ("sonnet", "gpt-6.1-sol"),
@@ -45,6 +48,22 @@ ROLES = {
     "git": (1, "maestro:worker", "medium", "git steward"),
 }
 
+# role: skill files the worker reads and follows, relative to the skills folder
+ROLE_SKILLS = {
+    "plan-settled": ["parallel-plans/SKILL.md"],
+    "plan-design": ["parallel-plans/SKILL.md"],
+    "implement": ["test-driven-development/SKILL.md"],
+    "bug-fix": ["systematic-debugging/SKILL.md"],
+    "failing-check": ["systematic-debugging/SKILL.md"],
+}
+TEST_SKILLS = {"test-driven-development/SKILL.md"}
+
+
+def skill_files(role, tests_waived=False):
+    """Absolute paths of the skill files a role's worker reads and follows; none for most roles."""
+    names = [name for name in ROLE_SKILLS.get(role, []) if not (tests_waived and name in TEST_SKILLS)]
+    return [str(SKILLS_ROOT / name) for name in names]
+
 
 def ceiling_tier(model):
     name = (model or "").lower()
@@ -54,7 +73,8 @@ def ceiling_tier(model):
     raise ValueError(f"unknown ceiling model {model!r}; use one of {', '.join(CEILINGS)}")
 
 
-def pick(role, ceiling, flags=0, spec_cannot_tighten=False, substantial=False, design_flaw=False, author_tier=None):
+def pick(role, ceiling, flags=0, spec_cannot_tighten=False, substantial=False, design_flaw=False, author_tier=None,
+         tests_waived=False):
     if role not in ROLES:
         raise ValueError(f"unknown role {role!r}; use one of {', '.join(ROLES)}")
     tier, agent, effort, why = ROLES[role]
@@ -86,6 +106,7 @@ def pick(role, ceiling, flags=0, spec_cannot_tighten=False, substantial=False, d
         "chatgpt": MODELS[resolved][1],
         "effort": effort,
         "agent": agent,
+        "skills": skill_files(role, tests_waived),
         "why": why,
     }
     if resolved == 3:
@@ -108,10 +129,11 @@ def main(argv=None):
     parser.add_argument("--substantial", action="store_true", help="plan review of a substantial plan")
     parser.add_argument("--design-flaw", action="store_true", help="failing check caused by a design flaw")
     parser.add_argument("--author-tier", type=int, help="the author's tier, for task-review and fix-check")
+    parser.add_argument("--tests-waived", action="store_true", help="the user waived tests: no test-first skill")
     args = parser.parse_args(argv)
     try:
         result = pick(args.role, args.ceiling, args.flags, args.spec_cannot_tighten, args.substantial,
-                      args.design_flaw, args.author_tier)
+                      args.design_flaw, args.author_tier, args.tests_waived)
     except ValueError as error:
         print(json.dumps({"error": str(error)}))
         return 2

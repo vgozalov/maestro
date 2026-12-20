@@ -241,6 +241,9 @@ package is path-limited (see "Parallel waves").
   review seat per task.
 - If an earlier task parked a finding in the area this task touches, carry
   a pointer to that ledger entry in the dispatch.
+- `[SKILL_FILES]` is the `skills` list `pick-tier.py --role implement`
+  printed (test-first unless tests are waived); delete the line when it is
+  empty. The worker has no Skill tool, so this path is how it gets the skill.
 - Record the implementer's agent identity from the dispatch result —
   fix-loop rounds 1-3 resume this agent.
 - Under the chief, every dispatch's first line — implementer, reviewer,

@@ -15,6 +15,8 @@ Subagent (maestro:worker; general-purpose where maestro's agents are not install
     Read your task brief first: [BRIEF_FILE]
     It contains the full task text from the plan.
 
+    Read and follow these files before starting: [SKILL_FILES]
+
     ## Context
 
     [Scene-setting: where this fits, dependencies, architectural context]

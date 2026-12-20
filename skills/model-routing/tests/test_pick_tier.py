@@ -79,6 +79,29 @@ class PickTierTest(unittest.TestCase):
             self.assertEqual(tier.main(["--role", "mechanical-fix", "--ceiling", "opus"]), 0)
         self.assertEqual(json.loads(buffer.getvalue())["claude"], "haiku")
 
+    def test_roles_name_their_skill_files_as_absolute_paths(self):
+        expected = {
+            "plan-design": "parallel-plans/SKILL.md",
+            "plan-settled": "parallel-plans/SKILL.md",
+            "implement": "test-driven-development/SKILL.md",
+            "bug-fix": "systematic-debugging/SKILL.md",
+            "failing-check": "systematic-debugging/SKILL.md",
+        }
+        for role, name in expected.items():
+            skills = tier.pick(role, "opus")["skills"]
+            self.assertEqual(len(skills), 1, role)
+            self.assertTrue(Path(skills[0]).is_absolute())
+            self.assertTrue(skills[0].endswith(name), role)
+            self.assertTrue(Path(skills[0]).is_file(), f"{skills[0]} is not shipped")
+
+    def test_roles_without_a_skill_get_none(self):
+        for role in ("narrow-research", "branch-review", "task-review", "git", "mechanical-fix", "triage"):
+            self.assertEqual(tier.pick(role, "opus")["skills"], [], role)
+
+    def test_waived_tests_drop_the_test_first_skill(self):
+        self.assertEqual(tier.pick("implement", "opus", tests_waived=True)["skills"], [])
+        self.assertEqual(len(tier.pick("bug-fix", "opus", tests_waived=True)["skills"]), 1)
+
 
 class LeanAgentHookTest(unittest.TestCase):
     def test_general_purpose_and_untyped_spawns_are_heavy(self):
