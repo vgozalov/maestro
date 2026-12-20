@@ -153,11 +153,13 @@ The build also hands off to these:
 
 [`agents/chief.md`](./agents/chief.md) is a Claude Code agent that delivers a feature through subagents and Codex jobs and never codes itself: research, plan, plan review, your approval, parallel build, whole-branch review, report with token costs. Its pipeline lives in the `chief` skill; it routes every job with `model-routing`, plans with `parallel-plans`, and builds with `parallel-briefs` or `parallel-build`, so install those skills first.
 
-The `skills` CLI installs skills, not agents, so copy the agent yourself:
+Its workers are three lean agents, [`worker`](./agents/worker.md), [`reviewer`](./agents/reviewer.md) and [`scout`](./agents/scout.md). Each loads only file, shell (and, for the scout, web) tools, so it starts with a fraction of the context of a `general-purpose` agent, which carries every skill, MCP tool and connector (in a headless test, 4.9k tokens against 32.8k; in a desktop session with connectors a general-purpose agent starts near 45k). In the plugin they are `maestro:worker`, `maestro:reviewer` and `maestro:scout`, and during a chief run the plugin's spawn hook turns a `general-purpose` spawn away to them.
+
+The `skills` CLI installs skills, not agents, so copy the agents yourself (copied, they are named `worker`, `reviewer` and `scout`):
 
 ```bash
-mkdir -p ~/.claude/agents && cp agents/chief.md ~/.claude/agents/   # every project
-# or: mkdir -p .claude/agents && cp agents/chief.md .claude/agents/ # one project
+mkdir -p ~/.claude/agents && cp agents/*.md ~/.claude/agents/   # every project
+# or: mkdir -p .claude/agents && cp agents/*.md .claude/agents/ # one project
 claude --agent chief        # tool limits enforced by the agent file
 # or, in any session: /chief <the task, a file path, or an issue number>
 ```

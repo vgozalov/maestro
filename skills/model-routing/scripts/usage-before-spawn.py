@@ -2,7 +2,10 @@
 """Claude Code PreToolUse hook: before a Claude agent or a Codex job is spawned, add the
 current usage of both accounts and the routing pick to the orchestrator's context.
 
-It never blocks or changes the spawn; some jobs need one provider's model or capability.
+It never blocks a spawn over usage; some jobs need one provider's model or capability. With
+--require-lean-agents it does block one thing: a Claude spawn without a lean agent type (none, or
+general-purpose), which would load every skill, MCP tool and connector into the worker. The denial
+names maestro's worker, reviewer and scout agents instead.
 
 Register it once per project in .claude/settings.json under "hooks" (adjust the path for a
 global install in ~/.claude/skills):
@@ -16,7 +19,8 @@ global install in ~/.claude/skills):
 
 The maestro plugin registers it itself (hooks/claude-code.json) with --during-chief-run: it then
 stays silent unless a chief run is active in the session's repository (the chief-run marker
-that git-check.py --start-run creates), so ordinary sessions never wait on a usage read.
+that git-check.py --start-run creates), so ordinary sessions never wait on a usage read. The
+plugin also passes --require-lean-agents, since it ships those agents; a project install does not.
 """
 import importlib.util
 import json
@@ -32,6 +36,8 @@ CODEX_JOB_LAUNCH = re.compile(
     r"(?:\"[^\"\n]*|'[^'\n]*|[^\s\"';&|]*)run-codex-job\.py"
 )
 CODEX_MODEL_FLAG = re.compile(r"--model[ =](\S+)")
+HEAVY_AGENT_TYPES = ("", "general-purpose")
+LEAN_AGENTS = "maestro:worker (build, fix, plan, git), maestro:reviewer (read-only review) or maestro:scout (research)"
 
 
 def load_usage_check():
@@ -85,6 +91,25 @@ def chief_run_active(cwd):
     return os.path.exists(os.path.join(cwd or ".", completed.stdout.strip()))
 
 
+def heavy_agent_spawn(hook_input):
+    """True for an Agent spawn that would run as general-purpose: no subagent_type, or that one."""
+    if hook_input.get("tool_name") not in ("Agent", "Task"):
+        return False
+    agent_type = (hook_input.get("tool_input") or {}).get("subagent_type") or ""
+    return agent_type.strip() in HEAVY_AGENT_TYPES
+
+
+def deny_output(reason):
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
+
+
+def heavy_agent_reason():
+    return (f"During a chief run, spawn {LEAN_AGENTS} instead of general-purpose: a general-purpose agent loads "
+            "every skill, MCP tool and connector, several times the start-up context. Keep the brief and the model; "
+            "pick-tier.py prints the agent for each role.")
+
+
 def hook_output(note):
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": note}}
 
@@ -96,6 +121,9 @@ def main():
         if spawn is None:
             return 0
         if "--during-chief-run" in sys.argv[1:] and not chief_run_active(hook_input.get("cwd")):
+            return 0
+        if "--require-lean-agents" in sys.argv[1:] and heavy_agent_spawn(hook_input):
+            print(json.dumps(deny_output(heavy_agent_reason())))
             return 0
         usage = load_usage_check()
         readings = usage.read_usage(CACHE_SECONDS)

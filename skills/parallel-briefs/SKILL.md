@@ -63,7 +63,7 @@ Add the task itself (requirements, acceptance checks) and the report format arou
 
 ## Launching
 
-With an agent tool, send all Phase 2 dispatches in one message so they run concurrently, each with its brief file path. Without one, open one session per brief.
+With an agent tool, send all Phase 2 dispatches in one message so they run concurrently, each with its brief file path, as `maestro:worker` (`general-purpose` where maestro's agents are not installed). Without one, open one session per brief.
 
 Tell every agent to stage and commit by explicit path only, since siblings have uncommitted work in the same tree. The brief's "Verify" block keeps each agent's test runs to its own files.
 

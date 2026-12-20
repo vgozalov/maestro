@@ -45,7 +45,7 @@ Return a direct answer, then up to <5> file:line references. Say "not found" pla
 ## Plan writer
 
 ```
-Use the parallel-plans skill. Goal: <one sentence>. User decisions, verbatim: <list>. Research: <summaries or paths>.
+Read and follow <skills folder>/parallel-plans/SKILL.md (you have no Skill tool). Goal: <one sentence>. User decisions, verbatim: <list>. Research: <summaries or paths>.
 Save to <the repo's plans folder>/<date>-<name>.md, following the repo's rule on whether plans are committed.
 Each task states files, exact signatures, interfaces consumed and produced, the user's exact values, one example to copy, and its verification command.
 Return the path and a five-line summary.

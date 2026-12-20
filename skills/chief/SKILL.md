@@ -27,7 +27,7 @@ For a file use `--file <path>`; for a GitHub or GitLab issue, `--issue <number o
 Run: <run folder>   Task: <task id or ->   Role: <research|plan|plan-review|implement|task-review|review|fix|fix-check|git>
 ```
 
-The tag is how the dashboard and the cost report find each agent, without you registering anything; a brief without it is invisible to both. `start` also starts the shared dashboard in the background, or joins the one already running; one dashboard shows the runs of every repo and worktree on the machine. Give the user the `dashboard` link it printed, which opens this run's agents. When `dashboard_server` is `failed`, pass on `dashboard_detail` in one line and carry on; the run does not depend on it. Never start `serve` yourself. The user archives finished runs from the dashboard; archive one yourself with `chief-run.py archive <run id>` only when asked.
+The tag is how the dashboard and the cost report find each agent, without you registering anything; a brief without it is invisible to both. `start` also starts the shared dashboard in the background, or joins the one already running; one dashboard shows the runs of every repo and worktree on the machine. Give the user the `dashboard` link it printed, which opens this run's agents. When `dashboard_server` is `failed`, pass on `dashboard_detail` in one line and carry on; the run does not depend on it. Never start `serve` yourself. The user archives finished runs from the dashboard; archive one yourself with `chief-run.py archive <run id>` only when asked. For usage across the whole machine rather than one run, `python3 <chief>/scripts/token-report.py --days 7 --compare 35` compares this week with an earlier one at no token cost.
 
 ## Setup
 
