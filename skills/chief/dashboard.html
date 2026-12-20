@@ -458,7 +458,10 @@ tr.agent.sel td:first-child { box-shadow: inset 2px 0 0 var(--lamp); }
 <section class="score" id="score" hidden role="dialog" aria-modal="true" aria-labelledby="s-title"></section>
 
 <script>
-const POLL_MS = 3000
+const POLL_MS = 3000          // between the end of one poll and the start of the next
+const POLL_MAX_MS = 30000     // the longest wait while the server is slow or failing
+const BOARD_TIMEOUT_MS = 20000
+const RECOVERY = /*RECOVERY*/null  // the server fills in its own script path, quoted for a shell
 const PHASES = ['intake', 'research', 'plan', 'implement', 'review', 'report', 'done']
 const COLS = [['intake', 'Intake'], ['research', 'Research'], ['plan', 'Plan'], ['implement', 'Implement'], ['review', 'Review'], ['report', 'Report'], ['paused', 'Paused'], ['done', 'Done']]
 const INSTRUMENT = { research: 'violin', plan: 'clarinet', implement: 'cello', review: 'trumpet', fix: 'clarinet', git: 'bass', other: 'violin' }
@@ -1222,6 +1225,7 @@ function card(r) {
     <div class="where"><span title="${esc(r.repo)}">${esc(repoName(r.repo))} · ${esc(r.source)}</span><span>${dur(r.started, r.ended)}</span>${sessionBadge(r)}</div>
     ${badge ? `<div class="cachebar">${badge}</div>` : ''}
     <h3>${esc(r.title)}</h3>
+    ${r.error ? `<div class="mix">could not be read: ${esc(r.error)}</div>` : ''}
     ${r.chat_title && r.chat_title !== r.title ? `<div class="mix">chat: ${esc(r.chat_title)}</div>` : ''}
     ${cardStaff(r)}
     <div class="stats"><span class="count">${players(r).length}<small>players</small></span>
@@ -1338,7 +1342,8 @@ function renderScore({ force = false } = {}) {
     side = `<div class="portrait"><svg viewBox="${vb}">${lit ? '<circle cx="9" cy="-40" r="70" fill="url(#lamp)"/>' : ''}<g class="${lit ? 'play' : ''}">${figure(kind, vb, `class="${sel.provider === 'chatgpt' ? 'patina' : ''}" style="${lit ? '' : 'opacity:.6'}"`)}</g></svg>
       <div><h3>${esc(sel.role)}${sel.task !== '-' ? ' · T' + esc(sel.task) : ''}</h3><div class="mix"><span class="prov ${sel.provider}">${sel.provider === 'claude' ? 'Claude' : 'ChatGPT'}</span> · ${esc(short(sel.model))} · ${dur(sel.started, sel.ended)}${sel.context ? ` · ${kTokens(sel.context.last)} context (peak ${kTokens(sel.context.peak)})` : ''} · ${money(sel.cost_usd)}</div>
       <div style="margin-top:6px"><span class="state ${esc(sel.status)}"><span class="bulb"></span>${esc(String(sel.status).replace('_', ' '))}${sel.verdict ? ' · ' + esc(sel.verdict.toLowerCase().replace(/_/g, ' ')) : ''}</span></div>
-      ${sel.description ? `<div class="mix" style="margin-top:4px">${esc(sel.description)}</div>` : ''}</div></div>
+      ${sel.description ? `<div class="mix" style="margin-top:4px">${esc(sel.description)}</div>` : ''}
+      ${sel.error ? `<div class="mix" style="margin-top:4px">could not read this record: ${esc(sel.error)}</div>` : ''}</div></div>
       ${(sel.acts || []).length ? `<div><div class="label" style="margin-bottom:6px">${lit ? 'now playing' : 'last tool calls'}</div><div class="acts">${sel.acts.map(([t, w]) => `<div><span>${esc(ago(t))}</span><span>${esc(w)}</span></div>`).join('')}</div></div>` : ''}
       ${sel.kind === 'chief' && sel.session_id ? (() => {
         const command = resumeCommand(r, sel.session_id)
@@ -1397,10 +1402,14 @@ function closeScore() { openKey = null; chatNote = null; $('score').hidden = tru
 
 /* ---------- archive ---------- */
 async function archive(keys, restore) {
-  const res = await fetch('/archive', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Chief-Dashboard': '1' }, body: JSON.stringify({ keys, archived: !restore }) })
-  if (!res.ok) { $('status').textContent = 'Archiving failed: ' + (await res.text()); return }
+  $('status').textContent = `${restore ? 'Restoring' : 'Archiving'} ${keys.length} run${keys.length === 1 ? '' : 's'}…`
+  let res
+  try {
+    res = await fetch('/archive', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Chief-Dashboard': '1' }, body: JSON.stringify({ keys, archived: !restore }) })
+  } catch { $('status').textContent = `${restore ? 'Restoring' : 'Archiving'} failed: the dashboard server did not answer.`; return }
+  if (!res.ok) { $('status').textContent = `${restore ? 'Restoring' : 'Archiving'} failed: ` + (await res.text()); return }
   lastActive = lastArchived = ''
-  await poll()
+  await pollNow()
 }
 
 /* ---------- events, polling ---------- */
@@ -1416,7 +1425,7 @@ document.addEventListener('click', async (e) => {
   if (chat) { await openChat(chat); return }
   const arch = t.closest('[data-archive]')
   if (arch) { const key = openKey; closeScore(); await archive([key], arch.dataset.archive === 'restore'); return }
-  if (t.closest('#archived-toggle')) { view = view === 'archived' ? 'active' : 'archived'; filter = null; await poll(); renderAll(); return }
+  if (t.closest('#archived-toggle')) { view = view === 'archived' ? 'active' : 'archived'; filter = null; await pollNow(); renderAll(); return }
   if (t.closest('#close')) return closeScore()
   const file = t.closest('[data-file]')
   if (file) { openFile = openFile === file.dataset.file ? null : file.dataset.file; openTranscript = null; renderScore({ force: true }); return }
@@ -1472,7 +1481,16 @@ function boardSig(text) {
   delete b.generated
   return JSON.stringify(b)
 }
-const fetchBoard = (url) => fetch(url, { cache: 'no-store', headers: DASH_HEADERS })
+const fetchBoard = async (url) => {
+  const res = await fetch(url, { cache: 'no-store', headers: DASH_HEADERS, signal: AbortSignal.timeout(BOARD_TIMEOUT_MS) })
+  if (!res.ok && res.status !== 403) {  // the server answered with an error: say what it was
+    let detail = ''
+    try { detail = JSON.parse(await res.text()).error || '' } catch {}
+    throw new BoardError(detail || `the server answered ${res.status}`)
+  }
+  return res
+}
+class BoardError extends Error {}
 const STALE_PAGE = 'This page is out of date — reload it.'
 
 /* A ?run= link resolves like the server's find_run: the key, else a bare id that exactly one run has. */
@@ -1510,6 +1528,7 @@ async function poll() {
     const res = await fetchBoard('/board.json')
     if (res.status === 403) { $('status').textContent = STALE_PAGE; return }
     const text = await res.text()
+    failures = 0  // the server answered with a board; every early return below is a success
     const sig = boardSig(text), data = JSON.parse(text)
     let changed = sig !== lastActive
     if (changed) { lastActive = sig; active = data }
@@ -1532,14 +1551,35 @@ async function poll() {
       await openLinked(linked)
       linkedOnce = true  /* only after it completed: a failed archive fetch throws past this and is retried next poll */
     } else if (openKey && !openFile && !openTranscript) renderScore()
-  } catch {
-    $('status').textContent = 'The dashboard server is not answering. The next chief run starts it again, or run: python3 <chief skill>/scripts/chief-run.py dashboard'
+  } catch (error) {
+    failures++
+    $('status').textContent = pollFailure(error)
   }
 }
+/* What the status line says when a poll fails: why, and how old the board on screen is. */
+function pollFailure(error) {
+  const b = board(), age = b && b.generated ? Math.max(0, Math.round((Date.now() - new Date(b.generated)) / 1000)) : null
+  const shown = age == null ? 'No board yet.' : `Showing the board from ${age < 120 ? age + ' s' : Math.round(age / 60) + ' min'} ago.`
+  if (error instanceof BoardError) return `The board failed to build: ${error.message}. ${shown}`
+  if (error && (error.name === 'TimeoutError' || error.name === 'AbortError')) return `The dashboard server is busy and did not answer in ${BOARD_TIMEOUT_MS / 1000} s; trying again. ${shown}`
+  return `The dashboard server is not answering. ${shown} The next chief run starts it again, or run: ${RECOVERY || 'chief-run.py dashboard, from the chief skill’s scripts folder'}`
+}
+/* One poll at a time: the next starts after the last ends, later while the server keeps failing, and not at all
+   while the tab is hidden. pollNow() runs one at once, after any poll already in flight. */
+let failures = 0, polling = null, timer = null, parked = false
+function pollOnce() { return polling || (polling = poll().finally(() => { polling = null })) }
+async function pollNow() { if (polling) await polling; return pollOnce() }
+function nextPollIn() { return Math.min(POLL_MS * 2 ** failures, POLL_MAX_MS) }
+async function loop() {
+  clearTimeout(timer)
+  if (document.hidden) { parked = true; return }
+  await pollOnce()
+  timer = setTimeout(loop, nextPollIn())
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && parked) { parked = false; loop() } })
 $('stage-toggle').addEventListener('click', () => setStage(!stageCollapsed))
 setStage(stageSaved(), false)
-poll()
-setInterval(poll, POLL_MS)
+loop()
 </script>
 </body>
 </html>

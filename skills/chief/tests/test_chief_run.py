@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import re
 import shlex
 import shutil
 import signal
@@ -582,6 +583,10 @@ import http.server, json, os, sys
 port, health = int(sys.argv[2]), sys.argv[3]  # argv[1] is "serve", as in a real dashboard's command line
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/health" and health == "slow":  # a dashboard busy building: it answers, but too late
+            import time
+            time.sleep(30)
+            return
         if self.path == "/health" and health != "none":
             body = json.dumps({"app": "chief-dashboard", "version": int(health), "pid": os.getpid()}).encode()
             self.send_response(200)
@@ -665,6 +670,15 @@ class EnsureDashboardTest(unittest.TestCase):
         result = chief.ensure_dashboard(self.port)
         self.assertEqual(result["server"], "replaced", result)
         self.assertIsNotNone(old.wait(timeout=5))
+
+    @unittest.skipUnless(shutil.which("lsof"), "finding a server without /health needs lsof")
+    def test_a_busy_dashboard_is_left_running(self):
+        busy = self.fake("slow", script_name="chief-run.py")
+        with unittest.mock.patch.object(chief, "HEALTH_RETRY_SECONDS", 0.5):
+            result = chief.ensure_dashboard(self.port)
+        self.assertEqual(result["server"], "running", result)
+        self.assertIn("busy", result["detail"])
+        self.assertIsNone(busy.poll(), "a dashboard that answers slowly is never killed")
 
     def test_another_program_on_the_port_is_left_alone(self):
         other = self.fake("none", script_name="other-app.py")
@@ -750,6 +764,156 @@ class ActivityTest(Workspace):
         acts, _ = chief.codex_acts(str(log))
         self.assertEqual([text for _, text in acts], ["Edit ui/Panel.jsx", "Bash rg bitDepth src/"])
         self.assertIsNotNone(acts[0][0], "the newest call carries the log's time")
+
+
+class BadRecordTest(Workspace):
+    """One record the board cannot read never takes the board down (#24)."""
+
+    def events(self, *commands):
+        log = Path(self.folder.name) / "events.jsonl"
+        log.write_text("\n".join(json.dumps({"type": "item.completed", "item": {"id": str(n), "type": "command_execution", "command": c}})
+                                 for n, c in enumerate(commands)) + "\n")
+        return str(log)
+
+    def test_an_empty_codex_command_is_a_plain_bash_call(self):
+        for command in ("/bin/zsh -lc ''", '/bin/zsh -lc "   "', "", None):
+            acts, _ = chief.codex_acts(self.events(command))
+            self.assertEqual([text for _, text in acts], ["Bash"], command)
+        acts, _ = chief.codex_acts(self.events('/bin/zsh -lc "npm test"'))
+        self.assertEqual([text for _, text in acts], ["Bash npm test"])
+
+    def test_events_that_are_not_objects_are_skipped(self):
+        log = Path(self.folder.name) / "events.jsonl"
+        log.write_text('1\n"text"\n[1]\n{"type": "item.completed", "item": "x"}\n')
+        self.assertEqual(chief.codex_acts(str(log))[0], [])
+
+    def test_an_unreadable_codex_record_is_a_row_and_the_others_load(self):
+        run = self.start(title="X")
+        self.codex_record(run, "good")
+        self.codex_record(run, "bad", usage=[1, 2])  # valid JSON the row code cannot read
+        card = next(card for card in self.board()["runs"] if card["id"] == run.name)
+        rows = {agent["id"]: agent for agent in card["agents"]}
+        self.assertEqual(rows["codex-good"]["status"], "done")
+        self.assertEqual(rows["codex-bad"]["status"], "unreadable")
+        self.assertIn("AttributeError", rows["codex-bad"]["error"])
+        self.assertEqual(card["totals"]["chatgpt"]["agents"], 2)
+
+    def test_a_run_that_cannot_be_built_is_a_card_with_its_error(self):
+        good, bad = self.start(title="Good"), self.start(title="Bad", text="Another task")
+        state = json.loads((bad / "run.json").read_text())
+        (bad / "run.json").write_text(json.dumps({**state, "phases": 5}))
+        board = self.board()
+        cards = {card["title"]: card for card in board["runs"]}
+        self.assertNotIn("error", cards["Good"])
+        self.assertIn("error", cards["Bad"])
+        self.assertEqual(cards["Bad"]["agents"], [])
+        damaged = self.start(title="Damaged", text="A third task")
+        state = json.loads((damaged / "run.json").read_text())
+        (damaged / "run.json").write_text(json.dumps({**state, "started": 5, "ended": ["x"]}))
+        self.assertIn("Damaged", [card["title"] for card in self.board()["runs"]])  # odd field types never stop the list
+
+    def test_an_error_is_logged_once(self):
+        chief._REPORTED.clear()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            for _ in range(3):
+                chief.report_error("/x/codex-a.json", IndexError("list index out of range"))
+        self.assertEqual(err.getvalue().count("IndexError"), 1)
+
+
+class BoardBuildsTest(unittest.TestCase):
+    """Requests share one board build at a time (#24)."""
+
+    def test_concurrent_requests_share_one_build(self):
+        calls, gate = [], threading.Event()
+
+        def build(view):
+            calls.append(view)
+            gate.wait(2)
+            return "board"
+        builds = chief.BoardBuilds(build)
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(builds.get("active"))) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        time.sleep(0.2)
+        gate.set()
+        for thread in threads:
+            thread.join(5)
+        self.assertEqual((calls, results), (["active"], ["board"] * 4))
+        self.assertTrue(builds.last["ok"])
+
+    def test_a_stale_build_is_rebuilt_and_a_failure_is_recorded(self):
+        outcomes = iter([ValueError("broken"), "board"])
+
+        def build(view):
+            outcome = next(outcomes)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        builds = chief.BoardBuilds(build, fresh=0)
+        with self.assertRaises(ValueError):
+            builds.get("active")
+        self.assertEqual((builds.last["ok"], builds.last["error"]), (False, "ValueError: broken"))
+        self.assertEqual(builds.get("active"), "board")
+        self.assertTrue(builds.last["ok"])
+
+
+class RecoveryCommandTest(unittest.TestCase):
+    def test_the_page_names_this_script_quoted_for_a_shell(self):
+        page = chief.dashboard_page()
+        self.assertNotIn("/*RECOVERY*/", page)
+        self.assertNotIn("<chief skill>", page)
+        command = json.loads(re.search(r"const RECOVERY = (\"(?:[^\"\\\\]|\\\\.)*\")", page).group(1))
+        self.assertEqual(shlex.split(command)[1:], [str(SCRIPT.resolve()), "dashboard"])
+
+    def test_the_idle_exit_is_off_unless_set(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CHIEF_DASHBOARD_IDLE_HOURS", None)
+            self.assertEqual(chief.auto_idle_hours(), 0)
+            os.environ["CHIEF_DASHBOARD_IDLE_HOURS"] = "6"
+            self.assertEqual(chief.auto_idle_hours(), 6)
+            os.environ["CHIEF_DASHBOARD_IDLE_HOURS"] = "soon"
+            self.assertEqual(chief.auto_idle_hours(), 0)
+
+
+FAILING_SERVER = """
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("chief_run", sys.argv[1])
+chief = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(chief)
+def boom(*args, **kwargs):
+    raise IndexError("list index out of range")
+chief.build_board = boom
+sys.argv = ["chief-run.py", "serve", "--port", sys.argv[2], "--refresh-usage", "0"]
+sys.exit(chief.main())
+"""
+
+
+class FailingBuildTest(unittest.TestCase):
+    """A board build that raises answers 500 with the error, and /health says the board is failing (#24)."""
+
+    def test_the_error_reaches_the_page_and_health(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        script = Path(folder.name) / "failing.py"
+        script.write_text(FAILING_SERVER)
+        port = free_port()
+        server = subprocess.Popen([sys.executable, "-B", str(script), str(SCRIPT), str(port)], cwd=folder.name,
+                                  env=os.environ | {"CHIEF_HOME": folder.name}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(server.wait)
+        self.addCleanup(server.terminate)
+        deadline = time.time() + 8
+        while chief.port_free(port) and time.time() < deadline:
+            time.sleep(0.05)
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/board.json", headers={"X-Chief-Dashboard": "1"})
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=10)
+        with caught.exception as error:
+            self.assertEqual(error.code, 500)
+            self.assertEqual(json.loads(error.read())["error"], "IndexError: list index out of range")
+        health = chief.dashboard_health(port)
+        self.assertFalse(health["last_build"]["ok"])
+        self.assertIn("IndexError", health["last_build"]["error"])
 
 
 class PlanTasksTest(Workspace):
@@ -1576,14 +1740,14 @@ class DashboardServerTest(Workspace):
         run = self.start(title="X")
         key = chief.run_key(str(self.repo.resolve()), run.name)
         state = json.loads((run / "run.json").read_text())
-        (run / "run.json").write_text(json.dumps({**state, "started": 5}))  # valid JSON the card code cannot read
+        (run / "run.json").write_text(json.dumps({**state, "phases": 5}))  # valid JSON the card code cannot read
         request = urllib.request.Request(f"http://127.0.0.1:{self.port}/open-chat", data=json.dumps({"key": key}).encode(), method="POST",
                                          headers={"Content-Type": "application/json", "X-Chief-Dashboard": "1"})
         with self.assertRaises(urllib.error.HTTPError) as caught:
             urllib.request.urlopen(request, timeout=10)
         with caught.exception as error:
             self.assertEqual(error.code, 500)
-            self.assertIn("replace", json.loads(error.read())["error"])
+            self.assertIn("not iterable", json.loads(error.read())["error"])
 
 
 class OpenChatTest(Workspace):

@@ -492,6 +492,63 @@ class RefreshTest(unittest.TestCase):
           lastInteract -= 5000; await poll(); return [during, pendingScore, $('score').innerHTML.includes('CSV export')]""")
         self.assertEqual(out, ["MARK", False, True])
 
+    def test_a_failed_build_shows_the_server_error_and_the_board_age(self):
+        text = run_page(f"""active = {json.dumps(self.BOARD)}; Date.now = () => new Date(active.generated).getTime() + 45000
+          fetch = async () => ({{ ok: false, status: 500, text: async () => JSON.stringify({{ error: 'IndexError: list index out of range' }}) }})
+          await poll(); return $('status').textContent""")
+        self.assertIn("The board failed to build: IndexError: list index out of range.", text)
+        self.assertIn("Showing the board from 45 s ago.", text)
+
+    def test_a_slow_server_is_reported_as_busy(self):
+        text = run_page("""fetch = async () => { const e = new Error('slow'); e.name = 'TimeoutError'; throw e }
+          await poll(); return $('status').textContent""")
+        self.assertIn("busy and did not answer in 20 s", text)
+
+    def test_an_unreachable_server_shows_a_command_without_placeholders(self):
+        text = run_page("""fetch = async () => { throw new TypeError('Failed to fetch') }; await poll(); return $('status').textContent""")
+        self.assertIn("not answering", text)
+        self.assertNotIn("<", text)
+
+    def test_polls_back_off_while_failing_and_recover_at_once(self):
+        out = run_page(f"""const start = nextPollIn()
+          fetch = async () => ({{ ok: false, status: 500, text: async () => '{{}}' }})
+          await poll(); await poll(); const twice = nextPollIn()
+          for (let i = 0; i < 6; i++) await poll(); const capped = nextPollIn()
+          fetch = async () => ({{ ok: true, status: 200, text: async () => JSON.stringify({json.dumps(self.BOARD)}) }})
+          await poll(); return [start, twice, capped, nextPollIn()]""")
+        self.assertEqual(out, [3000, 12000, 30000, 3000])
+
+    def test_only_one_poll_is_in_flight(self):
+        out = run_page("""const before = __fetches.length
+          const a = pollOnce(), b = pollOnce(); return [a === b, __fetches.length - before]""")
+        self.assertEqual(out, [True, 1])  # two calls while a poll is waiting: one request
+
+    def test_board_requests_carry_a_timeout(self):
+        sent = run_page(self.SERVE.format(board=json.dumps(self.BOARD)) + "; await poll(); return __fetches.filter(([u]) => u.includes('board.json')).map(([, i]) => !!i.signal)")
+        self.assertTrue(sent)
+        self.assertTrue(all(sent))
+
+    def test_a_hidden_tab_stops_polling_until_shown(self):
+        out = run_page(self.SERVE.format(board=json.dumps(self.BOARD)) + """
+          await polling; document.hidden = true; const before = __fetches.length
+          await loop(); const hidden = __fetches.length - before
+          document.hidden = false; document.__fire('visibilitychange'); await polling
+          clearTimeout(timer); return [hidden, parked, __fetches.length - before > 0]""")
+        self.assertEqual(out, [0, False, True])
+
+    def test_the_page_never_repeats_a_timer(self):
+        self.assertNotIn("setInterval(", page_script())
+
+    def test_unreadable_records_are_shown_with_their_error(self):
+        bad = {"id": "codex-bad", "provider": "chatgpt", "model": None, "task": "-", "role": "agent", "kind": "other",
+               "status": "unreadable", "error": "AttributeError: 'list' object has no attribute 'get'", "started": None, "ended": None,
+               "tokens": {"input": 0, "cached": 0, "output": 0, "reasoning": 0}, "cost_usd": 0, "acts": [], "context": None}
+        board = sample_board([sample_run(agents=[bad]), sample_run(key="r2@abc", id="r2", title="Broken", error="TypeError: 'int' object is not iterable")])
+        out = run_page(f"""active = {json.dumps(board)}; renderProgramme(); const prog = $('prog').innerHTML
+          openKey = 'r1@abc'; openAgent = 'codex-bad'; renderScore({{ force: true }})
+          return [prog.includes('could not be read: TypeError'), $('score').innerHTML.includes('could not read this record: AttributeError')]""")
+        self.assertEqual(out, [True, True])
+
     def test_a_403_asks_for_a_reload(self):
         text = run_page("""fetch = async () => ({ ok: false, status: 403, text: async () => 'This page is out of date — reload it.' })
           await poll(); return $('status').textContent""")
@@ -863,7 +920,7 @@ class CacheBadgeTest(unittest.TestCase):
         self.assertEqual(out, ["cache hot · 60m left", "cache hot · 30m left", 1])
 
     def test_the_badge_adds_no_timer(self):
-        self.assertEqual(PAGE.read_text().count("setInterval("), 1)
+        self.assertEqual(PAGE.read_text().count("setInterval("), 0)
         self.assertNotIn("setTimeout(", PAGE.read_text().split("function tickCache")[1].split("\nfunction ")[0])
 
 
@@ -1096,7 +1153,7 @@ const titles = () => __row.children.map((c) => c.querySelector('h3').textContent
             self.assertEqual(out["again"][key], out["first"][key], key)
         self.assertEqual(out["afterPoll"]["timers"], out["again"]["timers"])
         self.assertEqual(out["renders"], 1)  # one stage tick per poll
-        self.assertEqual(out["afterPoll"]["interval"], 1)  # the page's own poll timer, and nothing else repeating
+        self.assertEqual(out["afterPoll"]["interval"], 0)  # nothing repeats: the poll loop schedules one poll at a time
         self.assertEqual(out["afterPoll"]["raf"], 0)
 
     def test_every_timer_the_stage_sets_is_tracked_so_it_can_be_stopped(self):
@@ -1282,7 +1339,7 @@ class StageTest(unittest.TestCase):
         self.assertIn('id="stage-row"', html)
         render = html.split("function renderStage")[1].split("\nfunction ")[0]
         self.assertNotIn("stage-row", render)
-        self.assertEqual(html.count("setInterval("), 1)
+        self.assertEqual(html.count("setInterval("), 0)
         flip = html.split("function flip")[1].split("\n  function ")[0]
         self.assertIn("translateX", flip)
         self.assertNotIn("scaleX", flip)
