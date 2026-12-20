@@ -1,4 +1,4 @@
-# Dashboard resilience: a board that survives many sessions and keeps its archive
+# Dashboard resilience: an SQLite store for the board and its archive
 
 Issues: #24 (hotfix), #23 (file-backed board), #16, #17, #18. Branch `fix/dashboard-resilience`.
 
@@ -37,23 +37,24 @@ Left out: their 30-minute idle exit, their style and Turkish text, maestro's reb
 1. `codex_acts` accepts an empty or whitespace command.
 2. Errors are isolated per Codex record, per Claude transcript, per chief session and per run. A failed record becomes an `unreadable` row with its error; a failed run becomes a card with `error`. Each error is logged once per file and exception, not per request.
 3. Handlers never drop a connection: any exception answers `500` with `{"error": ...}`; `BrokenPipeError` and `ConnectionResetError` are ignored. `/health` carries `last_build` (ok, seconds, at, error).
-4. One board build at a time: concurrent requests share the build in progress and a result younger than 2 s.
+4. One board build at a time: concurrent requests share the build in progress and a result younger than 2 s. Phase 2 replaces this with the collector.
 5. The page polls in a loop (next poll after the last ends), with a 20 s timeout, backoff to 30 s while the server is slow or failing, no polling while the tab is hidden, and a status line with the board's age and the server's error.
 6. `ensure_dashboard` replaces a dashboard only when it reports an older version. A port held by a `chief-run.py serve` that does not answer `/health` in time is retried and then reported as `running` with `detail: busy`, never killed. `CHIEF_DASHBOARD_IDLE_HOURS` sets the idle exit; `0` means never.
 7. The recovery command in the page is the server's real, quoted script path. `dashboard` reports `board: failing` with the error when the last build failed. README gives the plugin path.
 
 ## Phase 2: the store (#23, #17, #18)
 
-8. `skills/chief/scripts/dashboard_store.py`, loaded by `chief-run.py`. SQLite at `~/.chief/dashboard.sqlite3` (0600, folder 0700), WAL mode, schema version in `meta`.
-   - `files(path, size, mtime, offset, kind, tag_run, task, role, description, session_id, agent_id, first_at, last_at, done, report, acts, context, cache, title, cwd, error)`
-   - `requests(file, msg_id, ts, sidechain, model, input, output, cache_5m, cache_1h, cache_read, cost)` keyed by `(file, msg_id)`, replaced when a streamed message is written again.
-   - `codex(record_path, mtime, size, row)` for Codex job records and their event-log tail.
-   - `runs(key, card, archived_at)` holding the final card of every archived or finished run.
-9. Collector thread: every 5 s it scans for changed transcripts and Codex records, parses only appended bytes, commits per file. A file that fails is recorded with its error and retried when it changes. Requests never parse transcripts.
-10. Cards are assembled from the store: a subagent's sums come from `requests`; a chief session's from `requests` filtered by the run's time window and `sidechain = 0`, counting each message id once across the run's sessions.
-11. `/board.json` serves an index: run summaries, and for open runs only the compact agent list the stage needs (id, role, kind, status, provider, model). `/run.json?key=` serves one run's full card. The JSON is built when the collector commits a change, and served with an `ETag`; the page sends `If-None-Match` and gets `304` when nothing changed.
-12. Archive writes the run's final card to `runs` and returns at once (#18). The archived view reads only `runs`: no transcript access, so it works after transcripts are deleted. Search and paging over archived runs by title, repo and date.
-13. `list_runs` keeps a run whose folder is gone when the store holds its final card.
+8. `skills/chief/scripts/dashboard_store.py`, loaded by `chief-run.py`. SQLite at `~/.chief/dashboard.sqlite3` (0600, folder 0700), WAL mode, incremental auto-vacuum, schema version in `meta`. Transcript tables are derived data: a schema change drops and rebuilds them, while `meta` and `cards` are kept.
+   - `files(path, size, mtime_ns, ino, offset, lines, checksum, version, head_ok, head, last_text, ours, custom_title, ai_title, cwd, kept)`: one row per transcript. `offset` is how far it was read; `checksum` covers the 256 bytes before it, so a rewritten file is read again from the start. `version` drives an optimistic check, so two processes that write the same file's rows do not mix them.
+   - `records(path, line, ts, at, side, kind, key, msg, msg_id, model, usage, input, output, cache_read, cache_create, write_1h, write_5m, stop, acts)`: one row per transcript line that counts. Token columns are NUMERIC so counts stay integers. Sums are computed from rows on each build, so a chief session's time window, and each message id counted once across resumed sessions, give the same totals as parsing the file.
+   - `mentions(path, kind, text)`: run ids and run-folder paths that a main session names, used to find the chief session of a run that recorded none. Only a chief's own sessions (those that ran `chief-run.py`) keep records and mentions. Any other chat keeps only its offset, and is read again from the start once it becomes a chief's.
+   - `codex_logs(path, size, mtime_ns, data)`: the last actions from each Codex event log, read from its last 2 MiB.
+   - `cards(key, card, saved_at, digest)`: every run's last good card, written only when it changes.
+9. A collector thread rebuilds the active board every 3 s, and the archived board only while a page has asked for it in the last 2 minutes. A request serves the last build and never parses a transcript. It answers 503 before the first build and 500 when there is none and the build fails. Once a board exists, a failing build serves the last good board with `X-Board-Error`. The active board is saved to `meta` at most once a minute, so a restarted server answers at once.
+10. Each board carries an `ETag` over everything but its timestamp. The page sends `If-None-Match` and gets `304` when nothing changed.
+11. Archive takes the run's totals from its saved card and returns once the next build is done (#18). The archived view reads saved cards and never touches transcripts, so it works after they are deleted. A run whose folder or registry entry is gone stays in the archive, marked `gone`.
+12. Once an hour the store forgets transcripts last written a day or more before the oldest live run started, and transcripts that no longer exist. If a run comes back, its files are read again.
+13. Deferred to a follow-up: splitting `/board.json` into an index plus `/run.json?key=` (#16), and search and paging over archived runs.
 
 ## Phase 3: lifecycle and safety
 

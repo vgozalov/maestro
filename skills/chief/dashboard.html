@@ -1113,8 +1113,10 @@ function setStage(collapsed, save = true) {
 }
 
 /* ---------- toolbar, notices, programme ---------- */
+let buildError = null
 function renderStatus() {
   const b = board()
+  if (b && buildError) { $('status').textContent = pollFailure(new BoardError(buildError)); return }
   $('status').textContent = b ? `Updated ${new Date(b.generated).toLocaleTimeString()}${b.accounts && b.accounts.as_of ? `, usage as of ${new Date(b.accounts.as_of).toLocaleTimeString()}` : ', no usage reading yet'}. ${b.prices_note}.` : ''
 }
 function renderBar() {
@@ -1409,6 +1411,7 @@ async function archive(keys, restore) {
   } catch { $('status').textContent = `${restore ? 'Restoring' : 'Archiving'} failed: the dashboard server did not answer.`; return }
   if (!res.ok) { $('status').textContent = `${restore ? 'Restoring' : 'Archiving'} failed: ` + (await res.text()); return }
   lastActive = lastArchived = ''
+  etags.active = etags.archived = null
   await pollNow()
 }
 
@@ -1481,9 +1484,12 @@ function boardSig(text) {
   delete b.generated
   return JSON.stringify(b)
 }
-const fetchBoard = async (url) => {
-  const res = await fetch(url, { cache: 'no-store', headers: DASH_HEADERS, signal: AbortSignal.timeout(BOARD_TIMEOUT_MS) })
-  if (!res.ok && res.status !== 403) {  // the server answered with an error: say what it was
+const etags = { active: null, archived: null }  // the last board each view received; an unchanged one answers 304
+const etagOf = (res) => (res.headers && res.headers.get ? res.headers.get('ETag') : null)
+const fetchBoard = async (url, etag) => {
+  const headers = etag ? { ...DASH_HEADERS, 'If-None-Match': etag } : DASH_HEADERS
+  const res = await fetch(url, { cache: 'no-store', headers, signal: AbortSignal.timeout(BOARD_TIMEOUT_MS) })
+  if (!res.ok && res.status !== 403 && res.status !== 304) {  // the server answered with an error: say what it was
     let detail = ''
     try { detail = JSON.parse(await res.text()).error || '' } catch {}
     throw new BoardError(detail || `the server answered ${res.status}`)
@@ -1525,21 +1531,31 @@ async function openLinked(linked) {
 function renderAll() { renderStage(); renderBar(); renderProgramme(); if (openKey) renderScore() }
 async function poll() {
   try {
-    const res = await fetchBoard('/board.json')
+    const res = await fetchBoard('/board.json', active && etags.active)
     if (res.status === 403) { $('status').textContent = STALE_PAGE; return }
-    const text = await res.text()
-    failures = 0  // the server answered with a board; every early return below is a success
-    const sig = boardSig(text), data = JSON.parse(text)
-    let changed = sig !== lastActive
-    if (changed) { lastActive = sig; active = data }
-    else { active.generated = data.generated; if (pendingScore) active = data }
+    failures = 0  // the server answered; every early return below is a success
+    buildError = res.headers && res.headers.get ? res.headers.get('X-Board-Error') : null  // it serves its last good board
+    let changed = false
+    if (res.status === 304) active.generated = new Date().toISOString()  // unchanged, as of now
+    else {
+      const text = await res.text()
+      etags.active = etagOf(res)
+      const sig = boardSig(text), data = JSON.parse(text)
+      changed = sig !== lastActive
+      if (changed) { lastActive = sig; active = data }
+      else { active.generated = data.generated; if (pendingScore) active = data }
+    }
     if (view === 'archived') {
-      const res2 = await fetchBoard('/board.json?view=archived')
+      const res2 = await fetchBoard('/board.json?view=archived', archived && etags.archived)
       if (res2.status === 403) { $('status').textContent = STALE_PAGE; return }
-      const text2 = await res2.text()
-      const sig2 = boardSig(text2), data2 = JSON.parse(text2)
-      if (sig2 !== lastArchived) { lastArchived = sig2; archived = data2; changed = true }
-      else { archived.generated = data2.generated; if (pendingScore) archived = data2 }
+      if (res2.status === 304) archived.generated = new Date().toISOString()
+      else {
+        const text2 = await res2.text()
+        etags.archived = etagOf(res2)
+        const sig2 = boardSig(text2), data2 = JSON.parse(text2)
+        if (sig2 !== lastArchived) { lastArchived = sig2; archived = data2; changed = true }
+        else { archived.generated = data2.generated; if (pendingScore) archived = data2 }
+      }
     }
     renderStatus()
     tickCache()  // before the early return below, so an unchanged board still gets fresh minutes

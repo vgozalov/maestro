@@ -820,42 +820,228 @@ class BadRecordTest(Workspace):
         self.assertEqual(err.getvalue().count("IndexError"), 1)
 
 
-class BoardBuildsTest(unittest.TestCase):
-    """Requests share one board build at a time (#24)."""
+class ArchiveStoreTest(Workspace):
+    """Archived runs are read from their saved cards: they outlive their transcripts and their folder (#23)."""
 
-    def test_concurrent_requests_share_one_build(self):
-        calls, gate = [], threading.Event()
+    def archived_board(self):
+        return chief.build_board(str(self.repo), config_dir=str(self.config), prices=PRICES, with_git=False, archived=True)
 
-        def build(view):
-            calls.append(view)
-            gate.wait(2)
-            return "board"
-        builds = chief.BoardBuilds(build)
-        results = []
-        threads = [threading.Thread(target=lambda: results.append(builds.get("active"))) for _ in range(4)]
-        for thread in threads:
-            thread.start()
-        time.sleep(0.2)
-        gate.set()
-        for thread in threads:
-            thread.join(5)
-        self.assertEqual((calls, results), (["active"], ["board"] * 4))
-        self.assertTrue(builds.last["ok"])
+    def test_an_archived_run_keeps_its_agents_after_the_transcripts_are_deleted(self):
+        run = self.start(title="X")
+        self.transcript("a1", f"Run: {run}   Task: 1   Role: implement", [("claude-sonnet-5-5", BARE)])
+        self.board()
+        chief.archive_runs(str(self.repo), [run.name], config_dir=str(self.config), prices=PRICES)
+        shutil.rmtree(self.config / "projects")
+        card = next(card for card in self.archived_board()["runs"] if card["id"] == run.name)
+        self.assertEqual([agent["id"] for agent in card["agents"]], ["claude-a1"])
+        self.assertGreater(card["totals"]["claude"]["tokens"], 0)
 
-    def test_a_stale_build_is_rebuilt_and_a_failure_is_recorded(self):
-        outcomes = iter([ValueError("broken"), "board"])
+    def test_a_run_whose_folder_is_gone_stays_in_the_archive(self):
+        run = self.start(title="Gone")
+        self.transcript("a1", f"Run: {run}   Task: 1   Role: implement", [("claude-sonnet-5-5", BARE)])
+        self.board()
+        shutil.rmtree(run)
+        self.assertNotIn("Gone", [card["title"] for card in self.board()["runs"]])
+        archived = self.archived_board()
+        card = next(card for card in archived["runs"] if card["title"] == "Gone")
+        self.assertTrue(card["gone"])
+        self.assertEqual(len(card["agents"]), 1)
+        self.assertGreaterEqual(self.board()["archived_count"], 1)
+
+    def test_the_dashboard_archives_from_the_saved_card(self):
+        run = self.start(title="X")
+        self.board()
+        with unittest.mock.patch.object(chief, "build_cards", side_effect=AssertionError("rebuilt")):
+            chief.archive_runs(str(self.repo), [run.name], saved=True)
+        self.assertTrue(chief.read_json(chief.pointer_path(str(self.repo.resolve()), run.name))["archived"])
+
+
+class PruneStoreTest(Workspace):
+    def test_the_oldest_live_run_sets_what_is_kept(self):
+        run = self.start(title="X")
+        store = unittest.mock.Mock()
+        store.prune.return_value = 0
+        chief.prune_store(store, str(self.repo))
+        started = chief.parse_time(chief.read_json(run / "run.json")["started"])
+        self.assertEqual(store.prune.call_args[0][0], int((started - chief.PRUNE_MARGIN_SECONDS) * 1e9))
+
+    def test_archived_runs_do_not_hold_the_store(self):
+        run = self.start(title="X")
+        chief.archive_runs(str(self.repo), [run.name], config_dir=str(self.config), prices=PRICES)
+        store = unittest.mock.Mock()
+        chief.prune_store(store, str(self.repo))
+        self.assertGreater(store.prune.call_args[0][0], (time.time() - chief.PRUNE_MARGIN_SECONDS - 60) * 1e9)
+
+
+class CollectorTest(unittest.TestCase):
+    """The board is built in the background; a request serves the last build (#17, #24)."""
+
+    def collector(self, build, **kwargs):
+        collector = chief.Collector(build, interval=kwargs.pop("interval", 30), **kwargs)
+        return collector.start()
+
+    def test_requests_share_the_last_build(self):
+        calls = []
+        collector = self.collector(lambda view: calls.append(view) or {"generated": str(len(calls)), "runs": []})
+        first = collector.get("active", wait=5)
+        again = [collector.get("active", wait=5) for _ in range(5)]
+        self.assertEqual(calls, ["active"])
+        self.assertTrue(all(result is first for result in again))
+        self.assertTrue(collector.last["ok"])
+
+    def test_the_etag_ignores_the_timestamp(self):
+        stamps = iter(["a", "b"])
+        collector = self.collector(lambda view: {"generated": next(stamps), "runs": [1]})
+        first = collector.get("active", wait=5)["etag"]
+        collector.kick(wait=5)
+        self.assertEqual(collector.get("active")["etag"], first)
+
+    def test_a_kick_waits_for_a_fresh_build(self):
+        values = iter(range(100))
+        collector = self.collector(lambda view: {"generated": "x", "n": next(values)})
+        before = json.loads(collector.get("active", wait=5)["body"])["n"]
+        collector.kick(wait=5)
+        self.assertGreater(json.loads(collector.get("active")["body"])["n"], before)
+
+    def test_the_archived_view_is_built_only_while_asked_for(self):
+        calls = []
+        collector = self.collector(lambda view: calls.append(view) or {"generated": "x"})
+        collector.get("active", wait=5)
+        self.assertNotIn("archived", calls)
+        collector.get("archived", wait=5)
+        self.assertIn("archived", calls)
+
+    def test_a_failing_build_is_reported_and_an_older_board_kept(self):
+        outcomes = iter([{"generated": "x", "runs": []}, ValueError("broken")])
 
         def build(view):
             outcome = next(outcomes)
             if isinstance(outcome, Exception):
                 raise outcome
             return outcome
-        builds = chief.BoardBuilds(build, fresh=0)
-        with self.assertRaises(ValueError):
-            builds.get("active")
-        self.assertEqual((builds.last["ok"], builds.last["error"]), (False, "ValueError: broken"))
-        self.assertEqual(builds.get("active"), "board")
-        self.assertTrue(builds.last["ok"])
+        collector = self.collector(build)
+        good = collector.get("active", wait=5)
+        with contextlib.redirect_stderr(io.StringIO()):
+            collector.kick(wait=5)
+        self.assertIs(collector.get("active"), good)
+        self.assertEqual(collector.failing(), "ValueError: broken")
+
+    def test_the_store_is_tidied_after_a_build_and_its_failure_is_contained(self):
+        tidied = threading.Event()
+
+        def tidy():
+            tidied.set()
+            raise OSError("disk full")
+        with contextlib.redirect_stderr(io.StringIO()):
+            collector = self.collector(lambda view: {"generated": "x"}, tidy=tidy)
+            self.assertTrue(tidied.wait(5))
+            collector.kick(wait=5)
+        self.assertTrue(collector.last["ok"])
+
+    def test_a_saved_board_is_served_before_the_first_build(self):
+        gate = threading.Event()
+        collector = self.collector(lambda view: gate.wait(5) and {"generated": "new"}, saved={"active": {"body": "{}", "etag": '"old"'}})
+        self.assertEqual(collector.get("active", wait=0)["etag"], '"old"')
+        gate.set()
+
+
+class StoreTest(unittest.TestCase):
+    """dashboard_store: transcripts are read once, then only what was appended."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.store = chief.store_module().Store(os.path.join(self.folder.name, "home", "dashboard.sqlite3"))
+        self.addCleanup(self.store.close)
+        self.path = os.path.join(self.folder.name, "t.jsonl")
+        self.seen = []
+
+    def facts(self, text, line_no):
+        self.seen.append(line_no)
+        return chief.transcript_facts(text, line_no)
+
+    def line(self, n, marker=""):
+        return json.dumps({"type": "assistant", "timestamp": "2026-11-12T10:00:00Z", "uuid": f"u{n}",
+                           "message": {"id": f"m{n}", "model": "claude-sonnet-5-5", "usage": {"input_tokens": n, "output_tokens": 1},
+                                       "content": [{"type": "text", "text": f"reply {n} {marker}"}]}}) + "\n"
+
+    def test_the_file_is_private(self):
+        self.assertEqual(os.stat(self.store.path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.dirname(self.store.path)).st_mode & 0o777, 0o700)
+
+    def test_only_appended_lines_are_read(self):
+        Path(self.path).write_text(self.line(1) + self.line(2))
+        self.store.sync(self.path, self.facts)
+        with open(self.path, "a") as handle:
+            handle.write(self.line(3))
+        file = self.store.sync(self.path, self.facts)
+        self.assertEqual(self.seen, [0, 1, 2])
+        self.assertEqual([row["input"] for row in self.store.records(self.path)], [1, 2, 3])
+        self.assertEqual(file["last_text"], "reply 3")
+        self.store.sync(self.path, self.facts)
+        self.assertEqual(self.seen, [0, 1, 2], "an unchanged file is not read")
+
+    def test_a_line_still_being_written_waits(self):
+        whole = self.line(2)
+        Path(self.path).write_text(self.line(1) + whole[:20])
+        self.store.sync(self.path, self.facts)
+        self.assertEqual(len(self.store.records(self.path)), 1)
+        with open(self.path, "a") as handle:
+            handle.write(whole[20:])
+        self.store.sync(self.path, self.facts)
+        self.assertEqual([row["input"] for row in self.store.records(self.path)], [1, 2])
+
+    def test_a_rewritten_file_is_read_again(self):
+        Path(self.path).write_text(self.line(1) + self.line(2))
+        self.store.sync(self.path, self.facts)
+        Path(self.path).write_text(self.line(7) + self.line(8) + self.line(9))  # longer, different bytes before the old offset
+        self.store.sync(self.path, self.facts)
+        self.assertEqual([row["input"] for row in self.store.records(self.path)], [7, 8, 9])
+
+    def test_a_chat_that_is_not_a_chiefs_keeps_no_records_until_it_becomes_one(self):
+        Path(self.path).write_text(self.line(1, "20261212-0101-plan"))
+        file = self.store.sync(self.path, self.facts, main=True)
+        self.assertEqual((file["ours"], self.store.records(self.path)), (0, []))
+        self.assertFalse(self.store.names_run(self.path, "20261212-0101-plan"))
+        with open(self.path, "a") as handle:
+            handle.write(self.line(2, "chief-run.py phase 20261212-0101-plan /r/.chief/runs/20261212-0101-plan"))
+        file = self.store.sync(self.path, self.facts, main=True)
+        self.assertEqual(file["ours"], 1)
+        self.assertEqual([row["input"] for row in self.store.records(self.path)], [1, 2], "read again from the start")
+        self.assertTrue(self.store.names_run(self.path, "20261212-0101-plan"))
+        self.assertTrue(self.store.names_dir(self.path, "/r/.chief/runs/20261212-0101-plan"))
+        self.assertFalse(self.store.names_run(self.path, "20261212-0102"))
+
+    def test_run_folders_with_spaces_are_found(self):
+        Path(self.path).write_text(self.line(1, 'chief-run.py start; cd \\"/w/My Project/.chief/runs/20261212-0101-x\\"'))
+        self.store.sync(self.path, self.facts, main=True)
+        self.assertTrue(self.store.names_dir(self.path, "/w/My Project/.chief/runs/20261212-0101-x"))
+
+    def test_old_and_deleted_files_are_pruned_and_read_again_when_needed(self):
+        old, new = self.path, os.path.join(self.folder.name, "new.jsonl")
+        Path(old).write_text(self.line(1))
+        Path(new).write_text(self.line(2))
+        os.utime(old, ns=(1_000_000_000, 1_000_000_000))
+        self.store.sync(old, self.facts)
+        self.store.sync(new, self.facts)
+        self.assertEqual(self.store.prune(2_000_000_000), 1)
+        self.assertIsNone(self.store.file(old))
+        self.assertEqual(len(self.store.records(new)), 1)
+        self.store.sync(old, self.facts)
+        self.assertEqual([row["input"] for row in self.store.records(old)], [1])
+        os.remove(new)
+        self.assertEqual(self.store.prune(0), 1)
+        self.assertEqual(self.store.records(new), [])
+        self.assertEqual(self.store.db.execute("PRAGMA auto_vacuum").fetchone()[0], 2)
+
+    def test_cards_are_written_only_when_they_change_and_survive_a_new_schema(self):
+        self.assertTrue(self.store.save_card("k", {"a": 1}, "t"))
+        self.assertFalse(self.store.save_card("k", {"a": 1}, "t"))
+        self.store.set_meta("schema", "0")
+        self.store.close()
+        again = chief.store_module().Store(self.store.path)
+        self.addCleanup(again.close)
+        self.assertEqual(again.card("k"), {"a": 1})
 
 
 class RecoveryCommandTest(unittest.TestCase):
@@ -1633,6 +1819,17 @@ class DashboardServerTest(Workspace):
                 return error.code, error.read().decode()
 
     OK = {"X-Chief-Dashboard": "1"}
+
+    def test_an_unchanged_board_answers_304(self):
+        self.start(title="X")
+        request = urllib.request.Request(f"http://127.0.0.1:{self.port}/board.json", headers=self.OK)
+        with urllib.request.urlopen(request, timeout=20) as response:
+            etag = response.headers["ETag"]
+        self.assertTrue(etag)
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(urllib.request.Request(request.full_url, headers={**self.OK, "If-None-Match": etag}), timeout=20)
+        with caught.exception as error:
+            self.assertEqual(error.code, 304)
 
     def test_transcript_is_served_only_for_known_agents(self):
         run = self.start(title="X")
