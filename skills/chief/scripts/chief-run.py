@@ -66,14 +66,13 @@ BUCKET_SECONDS = 600  # spend is kept in 10-minute buckets for the sparkline and
 VERDICT = re.compile(r"^\W*(?:status\W*)?(DONE_WITH_CONCERNS|DONE|BLOCKED|FAILED|NEEDS_CONTEXT|APPROVED|CHANGES(?:_REQUESTED)?)\b", re.I)
 DEFAULT_DAYS = 14
 DASHBOARD_APP = "chief-dashboard"
-DASHBOARD_VERSION = 8  # a running dashboard older than this is replaced by the next run
+DASHBOARD_VERSION = 9  # a running dashboard older than this is replaced by the next run
 DEFAULT_PORT = int(os.environ.get("CHIEF_DASHBOARD_PORT") or 8765)
 COLLECT_SECONDS = 3  # the collector rebuilds the board this often; a request serves its last build
 INDEX_AGENT_KEYS = ("id", "kind", "role", "provider", "model", "status", "superseded", "cost_usd")  # what the board's index keeps per agent; /run.json has the rest
 REQUEST_TIMEOUT_SECONDS = 10  # a connection that sends or reads nothing for this long is dropped
 MAX_CONNECTIONS = 32  # connections served at once; more are closed at once
 STALE_IDLE_SECONDS = 600  # a dashboard whose own code changed exits after this long with no page open
-PANEL_OPEN_SECONDS = 15  # how long a panel's open command may take to print its link
 PANEL_APP = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 LOCAL_URL = re.compile(r"https?://(?:127\.0\.0\.1|localhost)(?::\d{1,5})?(?:/[^\s\"'<>]*)?")
 PRUNE_SECONDS = 3600  # how often the store forgets transcripts no live run can need
@@ -479,6 +478,7 @@ CONTEXT_PARTS = {  # what Claude Code adds to a conversation as attachments, by 
     "mcp_instructions_delta": "tool_listings", "agent_listing_delta": "tool_listings"}
 NOT_CONTEXT = {"prompt_snapshot"}  # attachments the transcript keeps for itself, never sent to the model
 CHARS_PER_TOKEN = 4  # the estimate for context parts the API does not measure
+CONTEXT_KEYS = ("system", "instructions", "skills", "tool_listings", "hooks", "other", "tool_outputs", "unattributed")
 
 
 def text_size(value):
@@ -714,7 +714,7 @@ def real_path(path):
     return os.path.realpath(path)
 
 
-def context_parts(rows, first, start=None, end=None):
+def context_parts(rows, first, start=None, end=None, last=None):
     """What filled a Claude agent's context, estimated from transcript text (CHARS_PER_TOKEN), beside the measured
     first call: {"instructions", "skills", "tool_listings", "hooks", "other", "tool_outputs" (tokens), "by_tool"
     {name: tokens}, "system"}. "system" is the first call's measured context less the parts added before it: the
@@ -746,6 +746,8 @@ def context_parts(rows, first, start=None, end=None):
     tokens["by_tool"] = dict(sorted(((name, round(chars / CHARS_PER_TOKEN)) for name, chars in by_tool.items()),
                                     key=lambda item: -item[1]))
     tokens["system"] = max(0, first - round(before / CHARS_PER_TOKEN))
+    named = sum(tokens[key] for key in CONTEXT_KEYS if key != "unattributed")
+    tokens["unattributed"] = max(0, (last or 0) - named)  # the last call less the parts above: the brief, replies, and estimate error
     return tokens
 
 
@@ -759,7 +761,8 @@ def subagent_summary(store, path, prices, price_key):
         if tag:
             summary = summarize_records(store.records(path, from_line=1), prices)
             summary["report"] = (file["last_text"] or "")[-6000:]
-            summary["context_parts"] = context_parts(store.context(path), (summary["context"] or {}).get("first"))
+            measured = summary["context"] or {}
+            summary["context_parts"] = context_parts(store.context(path), measured.get("first"), last=measured.get("last"))
             meta = read_json(path[: -len(".jsonl")] + ".meta.json", {}) or {}
             meta = meta if isinstance(meta, dict) else {}
             summary.update(tag_run=tag.group(1), task=tag.group(2) or "-", role=tag.group(3) or meta.get("agentType") or "agent",
@@ -931,7 +934,8 @@ def chief_sessions(config_dir, run, prices, since, candidates=None):
         seen = set()  # the records each session counts; a resumed chat's copy of an earlier one's is not counted again
         summaries = [summarize_records(store.records(path), prices, start=start, end=end, sidechain=False, seen=seen) for path, _, _ in found]
         for (path, _, _), summary in zip(found, summaries):
-            summary["context_parts"] = context_parts(store.context(path), (summary["context"] or {}).get("first"), start, end)
+            measured = summary["context"] or {}
+            summary["context_parts"] = context_parts(store.context(path), measured.get("first"), start, end, measured.get("last"))
         remember(_CHIEF_SUMMARIES, key, summaries, limit=2000)
     rows = [read_chief_session(run, path, file, sure, parsed, index == 0)
             for index, ((path, file, sure), parsed) in enumerate(zip(found, _CHIEF_SUMMARIES[key]))]
@@ -1326,20 +1330,28 @@ def build_card(run, claude_rows, prices):
 
 
 def run_context(agents):
-    """The run's context in sum: how many Claude agents report it, their measured first calls (on average and in
-    all), and the estimated tool output and hook text they added, with the tools that added the most."""
+    """The run's context in sum, over its Claude agents that report it: the measured first and last calls (in all
+    and on average), each part of CONTEXT_KEYS added up, and tool output by tool. ChatGPT agents are counted apart:
+    Codex does not report context per call."""
     measured = [agent for agent in agents if (agent.get("context") or {}).get("first") and not agent.get("superseded")]
+    codex = sum(1 for agent in agents if agent.get("provider") == "chatgpt" and not agent.get("superseded"))
     if not measured:
-        return None
+        return {"agents": 0, "codex_agents": codex} if codex else None
     firsts = [agent["context"]["first"] for agent in measured]
-    by_tool = {}
+    parts, by_tool = {key: 0 for key in CONTEXT_KEYS}, {}
     for agent in measured:
-        for name, tokens in ((agent.get("context_parts") or {}).get("by_tool") or {}).items():
+        found = agent.get("context_parts") or {}
+        for key in CONTEXT_KEYS:
+            parts[key] += found.get(key) or 0
+        for name, tokens in (found.get("by_tool") or {}).items():
             by_tool[name] = by_tool.get(name, 0) + tokens
-    return {"agents": len(measured), "first_avg": round(sum(firsts) / len(firsts)), "first_total": sum(firsts),
-            "tool_outputs": sum((agent.get("context_parts") or {}).get("tool_outputs") or 0 for agent in measured),
-            "hooks": sum((agent.get("context_parts") or {}).get("hooks") or 0 for agent in measured),
-            "top_tools": [[name, tokens] for name, tokens in sorted(by_tool.items(), key=lambda item: -item[1])[:5]]}
+    ranked = sorted(by_tool.items(), key=lambda item: -item[1])
+    tools = [[name, tokens] for name, tokens in ranked[:8]]
+    if len(ranked) > 8:
+        tools.append(["other tools", sum(tokens for _, tokens in ranked[8:])])
+    return {"agents": len(measured), "codex_agents": codex, "first_avg": round(sum(firsts) / len(firsts)), "first_total": sum(firsts),
+            "last_total": sum(agent["context"]["last"] for agent in measured),
+            "peak": max(agent["context"]["peak"] for agent in measured), "parts": parts, "by_tool": tools}
 
 
 def spend_summary(agents, archived_total, now=None):
@@ -1748,14 +1760,14 @@ class DashboardServer(http.server.ThreadingHTTPServer):
                 self.open_connections -= 1
 
 
-def dashboard_page(token="", read_only=False):
+def dashboard_page(token=""):
     page = DASHBOARD.read_text(encoding="utf-8")
     try:
         robots = ROBOTS.read_text(encoding="utf-8")
     except OSError:
         robots = ""  # the board still works; the stage draws no figures
     page = page.replace("<!--ROBOTS-->", robots, 1)
-    page = page.replace("/*TOKEN*/\"\"", json.dumps(token), 1).replace("/*READONLY*/false", "true" if read_only else "false", 1)
+    page = page.replace("/*TOKEN*/\"\"", json.dumps(token), 1)
     return page.replace("/*RECOVERY*/null", json.dumps(recovery_command()).replace("</", "<\\/"), 1)
 
 
@@ -1843,10 +1855,6 @@ def auto_idle_hours():
         return 0.0
 
 
-def env_on(name):
-    return os.environ.get(name, "").strip().lower() in ("1", "on", "yes", "true")
-
-
 def dashboard_record_path():
     """The running dashboard's record: pid, port, version and start time. Informational: a record whose process is
     gone is ignored, never acted on."""
@@ -1893,7 +1901,7 @@ def dashboard_status(port=None):
     if health:
         started = parse_time(health.get("started"))
         return {"running": True, "url": url, "pid": health.get("pid"), "version": health.get("version"),
-                "current": dashboard_current(health), "stale": bool(health.get("stale")), "read_only": bool(health.get("read_only")),
+                "current": dashboard_current(health), "stale": bool(health.get("stale")),
                 "uptime_s": round(time.time() - started) if started else None, "runs": health.get("runs"),
                 "store_bytes": health.get("store_bytes"), "last_build": health.get("last_build")}
     if answered:
@@ -1920,8 +1928,7 @@ def stop_dashboard(port=None):
 
 def panels_dir():
     """Where local panels announce themselves: one <app>.json each, written by the panel while it runs, with
-    app, name, version, url (on 127.0.0.1 or localhost), pid, and optionally open: the command, as a list of
-    arguments, that prints a fresh login link."""
+    app, name, version, url (on 127.0.0.1 or localhost) and pid. The dashboard links to the url; it runs nothing."""
     return os.path.join(chief_home(), "panels")
 
 
@@ -1944,30 +1951,9 @@ def read_panels(skip=DASHBOARD_APP):
         url = panel.get("url")
         if not isinstance(url, str) or LOCAL_URL.fullmatch(url) is None:
             continue
-        command = panel.get("open")
-        if command is not None and not (isinstance(command, list) and command and all(isinstance(part, str) for part in command)):
-            continue
         panels.append({"app": panel["app"], "name": str(panel.get("name") or panel["app"])[:80],
-                       "version": str(panel.get("version") or "")[:40], "url": url, "open": command})
+                       "version": str(panel.get("version") or "")[:40], "url": url})
     return panels
-
-
-def open_panel(app):
-    """(status, payload) for a link into a running panel: the link its open command prints, else its url."""
-    panel = next((panel for panel in read_panels() if panel["app"] == app), None)
-    if not panel:
-        return 404, {"error": f"no panel {app} is running"}
-    if not panel["open"]:
-        return 200, {"url": panel["url"]}
-    try:
-        completed = subprocess.run(panel["open"], capture_output=True, text=True, timeout=PANEL_OPEN_SECONDS,
-                                   stdin=subprocess.DEVNULL, cwd=chief_home())
-    except (OSError, subprocess.SubprocessError) as error:
-        return 502, {"error": f"{panel['name']} did not give a link: {error_text(error)}"}
-    link = LOCAL_URL.search(completed.stdout or "")
-    if completed.returncode != 0 or not link:
-        return 502, {"error": f"{panel['name']} did not give a link (exit {completed.returncode})"}
-    return 200, {"url": link.group(0)}
 
 
 def recovery_command():
@@ -2012,7 +1998,7 @@ def ensure_dashboard(port=None, wait=8):
         os.makedirs(chief_home(), exist_ok=True)
         with open(dashboard_log(), "a", encoding="utf-8") as log:
             subprocess.Popen([sys.executable, "-B", str(Path(__file__).resolve()), "serve", "--port", str(port),
-                              "--idle-hours", str(auto_idle_hours())] + (["--read-only"] if env_on("CHIEF_DASHBOARD_READ_ONLY") else []),
+                              "--idle-hours", str(auto_idle_hours())],
                              cwd=chief_home(), stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                              start_new_session=True)  # its own session: it outlives the chief's shell
         deadline = time.time() + wait
@@ -2032,14 +2018,19 @@ def board_index(board):
                                                    for agent in card.get("agents") or []]} for card in board.get("runs") or []]}
 
 
-def board_page(index, query="", limit=0, offset=0):
-    """The runs of a board index that match every word of the query (title, repo, run id, key, source, chat title or
-    start date), `limit` of them from `offset` (0: all). "total" is how many match."""
-    runs = index.get("runs") or []
+def board_page(index, query="", limit=0, offset=0, repo=""):
+    """The runs of a board index from one checkout (repo, or all) that match every word of the query (title, repo,
+    run id, key, source, chat title or start date), `limit` of them from `offset` (0: all). "total" is how many match."""
+    runs = [card for card in index.get("runs") or [] if not repo or card.get("repo") == repo]
     words = query.lower().split()
     if words:
         fields = ("title", "repo", "id", "key", "source", "chat_title", "started")
-        runs = [card for card in runs if all(word in " ".join(str(card.get(field) or "") for field in fields).lower() for word in words)]
+
+        def text(card):
+            started = parse_time(card.get("started"))
+            day = datetime.fromtimestamp(started) if started else None  # as the page shows it: "18 Dec", local time
+            return " ".join([str(card.get(field) or "") for field in fields] + ([f"{day.day} {day:%b %Y}"] if day else [])).lower()
+        runs = [card for card in runs if all(word in text(card) for word in words)]
     total = len(runs)
     offset = max(offset, 0)
     runs = runs[offset: offset + limit] if limit > 0 else runs[offset:]
@@ -2174,7 +2165,7 @@ class Collector:
                 self.cond.wait(deadline - time.monotonic())
 
 
-def serve(repo, port, refresh_minutes=5, days=DEFAULT_DAYS, idle_hours=0, read_only=False):
+def serve(repo, port, refresh_minutes=5, days=DEFAULT_DAYS, idle_hours=0):
     url = f"http://127.0.0.1:{port}/"
     token = secrets.token_urlsafe(24)  # in the page, and required on every write: a page from another server or start cannot write
     started_at, sources = now_iso(), source_stamps()
@@ -2262,7 +2253,7 @@ def serve(repo, port, refresh_minutes=5, days=DEFAULT_DAYS, idle_hours=0, read_o
             if url.path != "/health":
                 last_request["at"] = time.time()
             if url.path in ("/", "/index.html"):
-                return self.send(200, dashboard_page(token, read_only), "text/html; charset=utf-8")
+                return self.send(200, dashboard_page(token), "text/html; charset=utf-8")
             if url.path.startswith("/fonts/") and url.path[len("/fonts/"):] in FONTS:
                 try:
                     data = FONTS[url.path[len("/fonts/"):]].read_bytes()
@@ -2278,7 +2269,7 @@ def serve(repo, port, refresh_minutes=5, days=DEFAULT_DAYS, idle_hours=0, read_o
             if url.path == "/health":
                 active_board = (collector.results.get("active") or {}).get("index")
                 return self.send(200, json.dumps({"app": DASHBOARD_APP, "version": DASHBOARD_VERSION, "pid": os.getpid(), "port": port,
-                                                  "started": started_at, "stale": stale(), "read_only": read_only,
+                                                  "started": started_at, "stale": stale(),
                                                   "runs": len(active_board["runs"]) if active_board else None,
                                                   "last_build": collector.last, "store_bytes": store.size()}), "application/json")
             if url.path == "/board.json":
@@ -2291,21 +2282,20 @@ def serve(repo, port, refresh_minutes=5, days=DEFAULT_DAYS, idle_hours=0, read_o
                     return self.send(503, json.dumps({"error": "the board is still being built; the first build after an update reads every recent transcript once"}),
                                      "application/json")
                 body, etag = result["body"], result["etag"]
-                paging = {name: (query.get(name) or [""])[0] for name in ("q", "limit", "offset")}
+                paging = {name: (query.get(name) or [""])[0] for name in ("q", "limit", "offset", "repo")}
                 if any(paging.values()):  # a search or a page of the archive: cut from the last build, never rebuilt
                     try:
                         limit, offset = int(paging["limit"] or 0), int(paging["offset"] or 0)
                     except ValueError:
                         return self.send(400, json.dumps({"error": "limit and offset are numbers"}), "application/json")
-                    page = board_page(result.get("index") or json.loads(body), paging["q"][:200], limit, offset)
-                    body, etag = json.dumps(page), etag_of([etag, paging["q"][:200], limit, offset])
+                    page = board_page(result.get("index") or json.loads(body), paging["q"][:200], limit, offset, paging["repo"])
+                    body, etag = json.dumps(page), etag_of([etag, paging["q"][:200], limit, offset, paging["repo"]])
                 headers = [("ETag", etag)] + ([("X-Board-Error", collector.failing()[:300])] if collector.failing() else [])
                 if self.headers.get("If-None-Match") == etag:
                     return self.send(304, "", "application/json", headers)
                 return self.send(200, body, "application/json", headers)
             if url.path == "/panels.json":
-                return self.send(200, json.dumps([{key: panel[key] for key in ("app", "name", "version", "url")} for panel in read_panels()]),
-                                 "application/json")
+                return self.send(200, json.dumps(read_panels()), "application/json")
             if url.path == "/run.json":
                 key = (urllib.parse.parse_qs(url.query).get("key") or [""])[0]
                 card = collector.card(key)
@@ -2346,21 +2336,11 @@ def serve(repo, port, refresh_minutes=5, days=DEFAULT_DAYS, idle_hours=0, read_o
             port = self.server.server_port
             origin = self.headers.get("Origin")
             if (not host_allowed(self) or (origin is not None and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"))
-                    or url.path not in ("/archive", "/open-chat", "/panel-open") or self.headers.get("X-Chief-Dashboard") != "1"):
+                    or url.path not in ("/archive", "/open-chat") or self.headers.get("X-Chief-Dashboard") != "1"):
                 return self.send(403, "forbidden", "text/plain; charset=utf-8")
             if not secrets.compare_digest(self.headers.get("X-Chief-Token") or "", token):  # a page served before a restart
                 return self.send(403, "This page is out of date — reload it.", "text/plain; charset=utf-8")
-            if read_only:
-                return self.send(403, json.dumps({"error": "this dashboard is read-only"}), "application/json")
             last_request["at"] = time.time()
-            if url.path == "/panel-open":
-                try:
-                    length = min(int(self.headers.get("Content-Length") or 0), 4096)
-                    app = str(json.loads(self.rfile.read(length) or b"{}").get("app") or "")
-                except (ValueError, AttributeError):
-                    return self.send(400, json.dumps({"error": "send {\"app\": name}"}), "application/json")
-                status, payload = open_panel(app)
-                return self.send(status, json.dumps(payload), "application/json")
             if url.path == "/open-chat":
                 if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
                     return self.send(415, json.dumps({"error": "send application/json"}), "application/json")
@@ -2402,7 +2382,7 @@ def serve(repo, port, refresh_minutes=5, days=DEFAULT_DAYS, idle_hours=0, read_o
     record_path = dashboard_record_path()
     try:
         write_private_json(record_path, {"app": DASHBOARD_APP, "pid": os.getpid(), "port": port, "version": DASHBOARD_VERSION,
-                                         "started": started_at, "script": str(Path(__file__).resolve()), "read_only": read_only})
+                                         "started": started_at, "script": str(Path(__file__).resolve())})
     except OSError as error:
         report_error("writing the dashboard record", error)
     panel_path = os.path.join(panels_dir(), f"{DASHBOARD_APP}.json")
@@ -2473,7 +2453,6 @@ def main():
     for command in (board_command, serve_command):
         command.add_argument("--days", type=int, default=DEFAULT_DAYS,
                              help="leave out runs that ended more than this many days ago; 0 keeps all")
-    serve_command.add_argument("--read-only", action="store_true", help="serve the board without the archive and open-chat actions")
     serve_command.add_argument("--refresh-usage", type=int, default=5, metavar="MINUTES",
                                help="refresh both accounts' usage this often for the gauges; 0 turns it off")
     args = parser.parse_args()
@@ -2542,7 +2521,7 @@ def main():
                 result.update(board="failing", board_error=last.get("error"))
             print(json.dumps(result))
         else:
-            serve(repo, args.port, args.refresh_usage, days=args.days or None, idle_hours=args.idle_hours, read_only=args.read_only)
+            serve(repo, args.port, args.refresh_usage, days=args.days or None, idle_hours=args.idle_hours)
     except (ValueError, RuntimeError, OSError) as error:
         print(f"chief-run: {error}", file=sys.stderr)
         return 1

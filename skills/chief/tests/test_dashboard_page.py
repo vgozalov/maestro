@@ -1416,3 +1416,73 @@ class ArchiveButtonTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ArchiveSearchTest(unittest.TestCase):
+    def archived_board(self, titles, total):
+        board = sample_board([sample_run(key=f"r{i}@abc", title=t, archived=True, phase="done") for i, t in enumerate(titles)])
+        return {**board, "total": total}
+
+    def test_the_search_field_is_drawn_once_and_the_grid_under_it_is_redrawn(self):
+        first, second = self.archived_board(["Alpha"], 30), self.archived_board(["Beta"], 30)
+        out = run_page(f"""view = 'archived'; active = archived = {json.dumps(first)}; renderProgramme()
+          const prog = $('prog').innerHTML
+          archived = {json.dumps(second)}; renderProgramme()
+          return [prog, $('prog').innerHTML === prog, $('archive-grid').innerHTML, $('archive-count').textContent, $('archive-more-row').innerHTML]""")
+        self.assertIn('id="archive-q"', out[0])
+        self.assertTrue(out[1], "a poll never redraws the search field")
+        self.assertIn("Beta", out[2])
+        self.assertEqual(out[3], "showing 1 of 30")
+        self.assertIn("show 24 more", out[4])
+        self.assertIn("29 left", out[4])
+
+    def test_the_archive_request_carries_the_query_the_page_and_the_checkout(self):
+        url = run_page("archiveQuery = 'rate limit'; archiveShown = 48; filter = '/w/shop'; return archiveUrl()")
+        self.assertEqual(url, "/board.json?view=archived&limit=48&q=rate%20limit&repo=%2Fw%2Fshop")
+
+    def test_a_search_with_no_match_says_so(self):
+        html = run_page(f"view = 'archived'; archiveQuery = 'zzz'; active = archived = {json.dumps(self.archived_board([], 0))}; renderProgramme(); return $('prog').innerHTML")
+        self.assertIn("No archived run matches", html)
+        self.assertIn("0 of 0 matching", html)
+
+    def test_archived_cards_show_their_date(self):
+        html = run_page(f"return card({json.dumps(sample_run(archived=True, started='2026-12-18T12:00:00Z'))})")
+        self.assertIn("18 Dec · ", html)
+
+
+class PanelsPageTest(unittest.TestCase):
+    def test_running_panels_are_linked_in_a_new_tab_and_only_local_ones(self):
+        panels = [{"app": "memory", "name": "Memory", "version": "0.4", "url": "http://127.0.0.1:8080/"},
+                  {"app": "evil", "name": "Evil", "version": "", "url": "https://evil.example/"}]
+        html = run_page(f"fetch = async () => ({{ ok: true, status: 200, text: async () => JSON.stringify({json.dumps(panels)}) }}); await refreshPanels(); return $('panels').innerHTML")
+        self.assertIn('href="http://127.0.0.1:8080/"', html)
+        self.assertIn('target="_blank" rel="noopener"', html)
+        self.assertIn("Memory", html)
+        self.assertNotIn("evil", html)
+
+    def test_no_panels_or_no_server_shows_nothing(self):
+        html = run_page("fetch = async () => { throw new TypeError('Failed to fetch') }; await refreshPanels(); return $('panels').innerHTML")
+        self.assertEqual(html, "")
+
+
+class ContextViewTest(unittest.TestCase):
+    RUN_CONTEXT = {"agents": 2, "codex_agents": 1, "first_avg": 36_000, "first_total": 72_000, "last_total": 280_000, "peak": 151_000,
+                   "parts": {"system": 19_000, "instructions": 12_000, "skills": 0, "tool_listings": 30_000, "hooks": 400,
+                             "other": 0, "tool_outputs": 176_000, "unattributed": 30_000},
+                   "by_tool": [["Bash", 82_000], ["Read", 66_000]]}
+
+    def test_the_run_shows_every_agents_parts_added_up(self):
+        html = run_page(f"return runContext({{ context: {json.dumps(self.RUN_CONTEXT)} }})")
+        for text in ("2 Claude agents", "72k", "280k", "151k", "WHAT FILLED IT", "tool output", "176k", "not attributed",
+                     "Bash", "82k", "1 ChatGPT agent not counted"):
+            self.assertIn(text, html)
+        self.assertNotIn("skills", html, "a part with nothing in it is left out")
+
+    def test_a_player_shows_its_own_context_and_codex_says_why_it_has_none(self):
+        agent = {"provider": "claude", "context": {"first": 38_000, "last": 142_000, "peak": 151_000},
+                 "context_parts": {"system": 9_500, "tool_outputs": 88_000, "by_tool": {"Bash": 41_000}}}
+        out = run_page(f"return [agentContext({json.dumps(agent)}), agentContext({{ provider: 'chatgpt' }})]")
+        for text in ("38k", "142k", "151k", "9.5k", "88k", "Bash", "41k", "measured", "est."):
+            self.assertIn(text, out[0])
+        self.assertIn("Codex does not report context per call", out[1])
+

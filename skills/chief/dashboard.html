@@ -113,7 +113,11 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 
 /* The toggle row: its own line under the header row, in the flow (nothing is positioned over the gauges). It stays when the
    hall is hidden, and its bottom padding then closes the frame the way the header's top padding opens it. */
-.stage-bar { display: flex; justify-content: flex-end; padding: 2px 18px 10px; }
+.stage-bar { display: flex; justify-content: flex-end; align-items: center; gap: 8px; padding: 2px 18px 10px; }
+.stage-bar #panels { display: contents; }
+.chip.panel { display: inline-flex; gap: 6px; align-items: center; border-color: rgba(228,176,74,.5); color: var(--gold-lt); text-decoration: none; }
+.chip.panel:hover, .chip.panel:focus-visible { border-color: var(--gold); color: var(--lamp); }
+.chip.panel .arr { font-size: 11px; opacity: .8; }
 /* The hall: holds the row of stages. Each live run is its own small stage (.ens); the hall adds no band or line of its own,
    so the stage's gradient runs straight on into the row. Hidden with [hidden]: nothing inside it animates, and the script has
    already taken the stages out. */
@@ -416,6 +420,45 @@ tr.agent.sel td:first-child { box-shadow: inset 2px 0 0 var(--lamp); }
 @media (max-width: 620px) {
   .s-head h2 { font-size: 28px; }
 }
+/* archive: search, count, show more */
+.card .where .when { white-space: nowrap; flex: none; }
+.col.archived .col-head { align-items: center; }
+.col.archived .col-head .tools { align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+.find { font: 12px var(--f-mono); color: var(--cream); background: var(--night-2); border: 1.5px solid var(--line); border-radius: 8px; padding: 5px 9px; width: min(280px, 46vw); }
+.find::placeholder { color: var(--muted); opacity: .75; }
+.find:focus { outline: none; border-color: var(--gold); }
+.more { display: flex; justify-content: center; align-items: baseline; gap: 10px; padding: 8px 0 2px; }
+.more .link { font: 500 11.5px var(--f-mono); color: var(--muted); text-decoration: underline; text-underline-offset: 3px; }
+.more .link:hover { color: var(--gold-lt); }
+.more .n { font: 12px var(--f-mono); color: var(--muted); opacity: .75; }
+.empty.small { font-size: 17px; padding: 18px 8px; grid-column: 1 / -1; }
+/* context: the run's in the score, the selected player's beside it */
+.how { display: inline-block; font: 500 9.5px/1 var(--f-mono); letter-spacing: .06em; padding: 2px 5px 3px; border-radius: 6px; border: 1px solid; vertical-align: 1px; white-space: nowrap; font-style: normal; }
+.how.m { color: var(--gold-lt); border-color: rgba(243,213,143,.5); }
+.how.e { color: var(--muted); border-color: rgba(179,162,133,.6); border-style: dashed; }
+.ctx { display: grid; gap: 11px; padding: 12px 14px 14px; border: 1.5px solid var(--line); border-radius: 12px; background: rgba(20,13,8,.5); }
+.s-main .ctx { margin-bottom: 18px; }
+.ctx-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.ctx-head h4 { margin: 0; font: 400 19px/1 var(--f-display); }
+.ctx-head .mix { margin-left: auto; }
+.ctx-meas { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 7px; font: 12px var(--f-mono); color: var(--muted); }
+.ctx-meas b { font: 400 23px/1 var(--f-display); color: var(--cream); font-variant-numeric: tabular-nums; }
+.ctx-meas .arrow { color: var(--gold); }
+.ctx-sub { display: flex; align-items: baseline; gap: 8px; font: 500 11px/1.2 var(--f-mono); letter-spacing: .08em; color: var(--muted); }
+.ctx-sub .mix { letter-spacing: 0; margin-left: auto; font-size: 11px; }
+.ctx-bar { display: flex; gap: 2px; height: 16px; border-radius: 4px; overflow: hidden; background: rgba(228,176,74,.07); }
+.ctx-bar i { display: block; height: 100%; flex: none; }
+.ctx-bar i.rest, .legend .sw.rest { background: repeating-linear-gradient(135deg, rgba(179,162,133,.6) 0 2px, transparent 2px 5px); }
+.legend { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto auto; gap: 5px 8px; align-items: baseline; font: 12px var(--f-mono); }
+.legend .sw { width: 10px; height: 10px; border-radius: 2px; align-self: center; }
+.legend .nm { color: var(--cream); min-width: 0; }
+.legend .nm small { display: block; color: var(--muted); font-size: 10.5px; line-height: 1.3; }
+.legend .val, .bytool .val { text-align: right; font-variant-numeric: tabular-nums; color: var(--cream); }
+.bytool { display: grid; grid-template-columns: minmax(60px, auto) minmax(0, 1fr) auto auto; gap: 5px 8px; align-items: center; font: 12px var(--f-mono); }
+.bytool .rk { color: var(--cream); }
+.bytool .tb { height: 5px; border-radius: 3px; background: rgba(255,196,94,.12); overflow: hidden; }
+.bytool .tb i { display: block; height: 100%; background: #FFC45E; opacity: .8; }
+.ctx-none { font: 12px var(--f-mono); color: var(--muted); }
 </style>
 </head>
 <body>
@@ -440,7 +483,7 @@ tr.agent.sel td:first-child { box-shadow: inset 2px 0 0 var(--lamp); }
       <div class="ledger" id="ledger"></div>
     </div>
   </div>
-  <div class="stage-bar"><button class="chip" id="stage-toggle" type="button" aria-expanded="true" aria-controls="stage-hall">hide stage</button></div>
+  <div class="stage-bar"><span id="panels"></span><button class="chip" id="stage-toggle" type="button" aria-expanded="true" aria-controls="stage-hall">hide stage</button></div>
   <div class="hall" id="stage-hall"><div class="row" id="stage-row" aria-label="Ensembles: one per live chief run"></div></div>
 </section>
 
@@ -495,12 +538,16 @@ let lastActive = '', lastArchived = ''
 let pointerDown = false, pointerDownAt = 0, lastInteract = 0, pendingScore = false, lastScoreSig = ''
 const DASH_HEADERS = { 'X-Chief-Dashboard': '1' }
 const TOKEN = /*TOKEN*/""  // this server's write token; a page from before a restart is refused and asked to reload
-const READ_ONLY = /*READONLY*/false
+const ARCHIVE_PAGE = 24  // archived cards per page; "show more" adds this many
+const PANELS_EVERY_MS = 30000  // how often the page asks which panels run beside the dashboard
 const POST_HEADERS = { 'Content-Type': 'application/json', 'X-Chief-Dashboard': '1', 'X-Chief-Token': TOKEN }
 
 const $ = (id) => document.getElementById(id)
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 const money = (v) => v == null ? 'unpriced' : v > 0 && v < 0.005 ? '<$0.01' : '$' + Number(v).toFixed(2)
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+const shortDate = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : `${d.getDate()} ${MONTHS[d.getMonth()]}` }
+const kCtx = (n) => n == null ? '—' : n < 100 ? String(n) : n < 1e5 ? (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k' : n < 1e6 ? Math.round(n / 1000) + 'k' : (n / 1e6).toFixed(1) + 'M'
 const kTokens = (n) => n == null ? '—' : n < 1000 ? String(n) : n < 1000000 ? Math.round(n / 1000) + 'k' : (n / 1e6).toFixed(2) + 'M'
 const short = (m) => String(m || '?').replace(/^claude-/, '').replace(/-\d+(-\d+)*$/, '').replace(/^gpt-[\d.]+-/, '')
 const ms = (iso) => iso ? Date.parse(iso) : NaN
@@ -1124,10 +1171,13 @@ function renderStatus() {
 }
 function renderBar() {
   const runs = board() ? board().runs : []
-  const repos = [...new Set(runs.map((r) => r.repo))]
+  // The archive is paged: its checkouts come from the server's list, and its counts would only count this page.
+  const paged = view === 'archived' && board() && Array.isArray(board().repos)
+  const repos = paged ? board().repos.map((x) => x.repo) : [...new Set(runs.map((r) => r.repo))]
   if (filter && !repos.includes(filter) && view === 'active') filter = null
-  $('filters').innerHTML = repos.length < 2 ? '' : [`<button class="chip" type="button" data-repo="" aria-pressed="${!filter}">all · ${runs.length}</button>`]
-    .concat(repos.map((p) => `<button class="chip" type="button" data-repo="${esc(p)}" title="${esc(p)}" aria-pressed="${filter === p}">${esc(repoName(p))} · ${runs.filter((r) => r.repo === p).length}</button>`)).join('')
+  const n = (list) => paged ? '' : ` · ${list.length}`
+  $('filters').innerHTML = repos.length < 2 ? '' : [`<button class="chip" type="button" data-repo="" aria-pressed="${!filter}">all${n(runs)}</button>`]
+    .concat(repos.map((p) => `<button class="chip" type="button" data-repo="${esc(p)}" title="${esc(p)}" aria-pressed="${filter === p}">${esc(repoName(p))}${n(runs.filter((r) => r.repo === p))}</button>`)).join('')
   const count = active ? active.archived_count : 0
   $('archived-toggle').textContent = view === 'archived' ? 'back to the programme' : `archived · ${count}`
   $('archived-toggle').setAttribute('aria-pressed', view === 'archived')
@@ -1227,7 +1277,7 @@ function card(r) {
   const c = cost(r, 'claude'), g = cost(r, 'chatgpt'), t = c + g
   const tasks = r.tasks || [], badge = cacheBadge(r)
   return `<button class="card slip ${done ? 'done' : ''} ${r.quiet ? 'quiet' : ''}" type="button" data-run="${esc(r.key)}">
-    <div class="where"><span title="${esc(r.repo)}">${esc(repoName(r.repo))} · ${esc(r.source)}</span><span>${dur(r.started, r.ended)}</span>${sessionBadge(r)}</div>
+    <div class="where"><span title="${esc(r.repo)}">${esc(repoName(r.repo))} · ${esc(r.source)}</span><span class="when">${r.archived || view === 'archived' ? esc(shortDate(r.started)) + ' · ' : ''}${dur(r.started, r.ended)}</span>${sessionBadge(r)}</div>
     ${badge ? `<div class="cachebar">${badge}</div>` : ''}
     <h3>${esc(r.title)}</h3>
     ${r.error ? `<div class="mix">could not be read: ${esc(r.error)}</div>` : ''}
@@ -1246,13 +1296,9 @@ function renderProgramme() {
   const runs = visible()
   if (!board()) return
   sessionTotals = sessionCounts(runs)
+  if (view === 'archived') return renderArchive(runs)
   if (!runs.length) {
     $('prog').innerHTML = `<p class="empty" style="flex:1">${view === 'archived' ? 'Nothing archived yet.' : 'No runs yet. Start one with /chief and a task.'}</p>`
-    return
-  }
-  if (view === 'archived') {
-    $('prog').innerHTML = `<section class="col archived"><div class="col-head"><h2>Archived</h2><span class="n">${runs.length}</span></div>
-      <div class="grid-archived">${runs.map(card).join('')}</div></section>`
     return
   }
   $('prog').innerHTML = COLS.map(([key, label]) => {
@@ -1264,6 +1310,86 @@ function renderProgramme() {
       <div class="row"><button class="chip danger" type="button" id="archive-done-yes">archive ${here.length}</button><button class="chip" type="button" id="archive-done-no">keep them</button></div></div>` : ''
     return `<section class="col ${here.some((r) => live(r).length) ? 'playing' : ''}"><div class="col-head"><h2>${label}</h2>${tools}</div>${ask}<div class="cards">${here.map(card).join('')}</div></section>`
   }).join('')
+}
+
+/* The archive, searched and paged on the server. The search field is drawn once and kept while the grid under it
+   is redrawn, so typing is never interrupted by a poll. */
+let archiveQuery = '', archiveShown = ARCHIVE_PAGE, archiveTimer = null
+function archiveUrl() {
+  return `/board.json?view=archived&limit=${archiveShown}` + (archiveQuery ? '&q=' + encodeURIComponent(archiveQuery) : '')
+    + (filter ? '&repo=' + encodeURIComponent(filter) : '')
+}
+function renderArchive(runs) {
+  const total = archived && archived.total != null ? archived.total : runs.length
+  const count = archiveQuery ? `${runs.length} of ${total} matching` : `showing ${runs.length} of ${total}`
+  const left = Math.max(0, total - (archived ? archived.runs.length : 0))
+  const grid = runs.length ? runs.map(card).join('')
+    : `<p class="empty small">${archiveQuery ? `No archived run matches “${esc(archiveQuery)}”.` : 'Nothing archived yet.'}</p>`
+  const more = left ? `<button class="link" type="button" id="archive-more">show ${Math.min(ARCHIVE_PAGE, left)} more</button><span class="n">${left} left</span>` : ''
+  if ($('prog').innerHTML.includes('id="archive-q"')) { $('archive-grid').innerHTML = grid; $('archive-count').textContent = count; $('archive-more-row').innerHTML = more; return }
+  $('prog').innerHTML = `<section class="col archived"><div class="col-head"><h2>Archived</h2><span class="tools">
+      <input class="find" id="archive-q" type="search" placeholder="search title, repo, run id or date" aria-label="Search archived runs" autocomplete="off" spellcheck="false" value="${esc(archiveQuery)}">
+      <span class="n" id="archive-count">${esc(count)}</span></span></div>
+    <div class="grid-archived" id="archive-grid">${grid}</div><div class="more" id="archive-more-row">${more}</div></section>`
+}
+
+/* ---------- panels beside the dashboard ---------- */
+let panelsAt = 0
+async function refreshPanels() {
+  panelsAt = Date.now()
+  let list = []
+  try {
+    const res = await fetch('/panels.json', { cache: 'no-store', headers: DASH_HEADERS, signal: AbortSignal.timeout(BOARD_TIMEOUT_MS) })
+    if (res.ok) list = JSON.parse(await res.text())
+  } catch {}  // no panels, or an older server: the header shows none
+  const local = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/  // the server checks this too
+  $('panels').innerHTML = (Array.isArray(list) ? list : []).filter((x) => x && typeof x.url === 'string' && local.test(x.url))
+    .map((x) => `<a class="chip panel" href="${esc(x.url)}" target="_blank" rel="noopener" title="${esc(x.name)}${x.version ? ' ' + esc(x.version) : ''} · opens in a new tab">${esc(x.name)}<span class="arr">↗</span></a>`).join('')
+}
+
+/* ---------- context ---------- */
+const CONTEXT_PARTS = [
+  ['system', 'system', 'system prompt, tool definitions, the brief', '#6B4A1C'],
+  ['instructions', 'instructions', 'CLAUDE.md, memory files', '#C9993C'],
+  ['skills', 'skills', 'skill listing, invoked skills', '#F3D58F'],
+  ['tool_listings', 'tool listings', 'deferred tools, MCP, agents', '#B3A285'],
+  ['hooks', 'hooks', 'hook output', '#EFE4CF'],
+  ['other', 'other', 'date, environment, edited files', '#8A6A3A'],
+  ['tool_outputs', 'tool output', 'results of tool calls, by tool below', '#FFC45E'],
+  ['unattributed', 'not attributed', 'replies, prompts, estimate error', null],
+]
+const MEASURED = '<i class="how m" title="from the API usage numbers">measured</i>'
+const ESTIMATED = '<i class="how e" title="estimated from transcript text: characters ÷ 4">est.</i>'
+/* One context box: the measured line, the estimated parts as one bar with a legend, and tool output by tool. */
+function contextBox(title, hint, measuredLine, parts, byTool, note = '') {
+  const shown = CONTEXT_PARTS.map(([k, name, help, color]) => ({ k, name, help, color, v: (parts && parts[k]) || 0 })).filter((p) => p.v > 0)
+  const sum = shown.reduce((s, p) => s + p.v, 0) || 1
+  const bar = shown.map((p) => `<i ${p.color ? `style="width:calc(${(p.v / sum * 100).toFixed(2)}% - 2px);background:${p.color}"` : `class="rest" style="width:calc(${(p.v / sum * 100).toFixed(2)}% - 2px)"`} title="${p.name} · ${kCtx(p.v)} est."></i>`).join('')
+  const legend = shown.map((p) => `<span class="sw${p.color ? '' : ' rest'}"${p.color ? ` style="background:${p.color}"` : ''}></span><span class="nm">${p.name}<small>${p.help}</small></span><span class="val">${kCtx(p.v)}</span>${ESTIMATED}`).join('')
+  const tools = (byTool || []).filter(([, v]) => v > 0), top = Math.max(1, ...tools.map(([, v]) => v))
+  const toolRows = tools.length ? `<div class="ctx-sub">TOOL OUTPUT BY TOOL</div><div class="bytool">${tools.map(([k, v]) => `<span class="rk">${esc(k)}</span><span class="tb"><i style="width:${(v / top * 100).toFixed(1)}%"></i></span><span class="val">${kCtx(v)}</span>${ESTIMATED}`).join('')}</div>` : ''
+  return `<section class="ctx"><div class="ctx-head"><h4>${title}</h4><span class="mix">${hint}</span></div>
+    <div class="ctx-meas">${measuredLine}${MEASURED}</div>
+    ${shown.length ? `<div class="ctx-sub">WHAT FILLED IT<span class="mix">transcript text ÷ 4 ${ESTIMATED}</span></div><div class="ctx-bar" role="img" aria-label="estimated parts of the context">${bar}</div><div class="legend">${legend}</div>` : ''}
+    ${toolRows}${note ? `<div class="ctx-none">${note}</div>` : ''}</section>`
+}
+/* The whole run: every Claude agent's parts added up. */
+function runContext(r) {
+  const c = r.context
+  if (!c) return ''
+  const codex = c.codex_agents ? `${c.codex_agents} ChatGPT agent${c.codex_agents === 1 ? '' : 's'} not counted: Codex does not report context per call.` : ''
+  if (!c.agents) return contextBox('Context', 'the whole run', '<span>no Claude agent has reported usage yet</span>', null, null, codex)
+  const line = `<span>${c.agents} Claude agent${c.agents === 1 ? '' : 's'} · first calls</span><b>${kCtx(c.first_avg)}</b><span>on average (${kCtx(c.first_total)} in all) · last calls</span><b>${kCtx(c.last_total)}</b><span>in all · peak</span><b>${kCtx(c.peak)}</b>`
+  return contextBox('Context', 'the whole run, all Claude agents added up', line, c.parts, c.by_tool, codex)
+}
+/* One player: what it read on its first and last calls, and what filled it. */
+function agentContext(a) {
+  if (a.provider !== 'claude') return `<section class="ctx"><div class="ctx-head"><h4>Context</h4></div><div class="ctx-none">Codex does not report context per call.</div></section>`
+  const c = a.context
+  if (!c) return `<section class="ctx"><div class="ctx-head"><h4>Context</h4></div><div class="ctx-none">No usage numbers yet.</div></section>`
+  const line = `<span>first</span><b>${kCtx(c.first)}</b><span class="arrow">→</span><span>last</span><b>${kCtx(c.last)}</b><span>· peak</span><b>${kCtx(c.peak)}</b>`
+  const parts = a.context_parts
+  return contextBox('Context', 'tokens this player read per call', line, parts, parts ? Object.entries(parts.by_tool || {}) : null)
 }
 
 /* ---------- the score ---------- */
@@ -1367,6 +1493,7 @@ function renderScore({ force = false } = {}) {
       <div style="margin-top:6px"><span class="state ${esc(sel.status)}"><span class="bulb"></span>${esc(String(sel.status).replace('_', ' '))}${sel.verdict ? ' · ' + esc(sel.verdict.toLowerCase().replace(/_/g, ' ')) : ''}</span></div>
       ${sel.description ? `<div class="mix" style="margin-top:4px">${esc(sel.description)}</div>` : ''}
       ${sel.error ? `<div class="mix" style="margin-top:4px">could not read this record: ${esc(sel.error)}</div>` : ''}</div></div>
+      ${'context_parts' in sel || sel.provider !== 'claude' ? agentContext(sel) : ''}
       ${(sel.acts || []).length ? `<div><div class="label" style="margin-bottom:6px">${lit ? 'now playing' : 'last tool calls'}</div><div class="acts">${sel.acts.map(([t, w]) => `<div><span>${esc(ago(t))}</span><span>${esc(w)}</span></div>`).join('')}</div></div>` : ''}
       ${sel.kind === 'chief' && sel.session_id ? (() => {
         const command = resumeCommand(r, sel.session_id)
@@ -1398,7 +1525,7 @@ function renderScore({ force = false } = {}) {
         <div><span class="label">total</span><div class="v">${money(c + g)}</div></div>
         <div class="actions">${action}<button class="close" id="close" type="button">close · esc</button></div></div></div>
     <div class="measures">${measures(r)}</div>
-    <div class="s-body"><div class="s-main">${tasks}<section><div class="sec-head"><h3>Sections</h3><span class="mix">pick a player to read it</span></div>${sections}</section></div><aside class="s-side">${side}</aside></div>`
+    <div class="s-body"><div class="s-main">${tasks}${runContext(r)}<section><div class="sec-head"><h3>Sections</h3><span class="mix">pick a player to read it</span></div>${sections}</section></div><aside class="s-side">${side}</aside></div>`
   if (closeFocused && $('close')) $('close').focus({ preventScroll: true })
   if (focused) { const row = [...document.querySelectorAll('tr[data-agent]')].find((el) => el.dataset.agent === focused); if (row) row.focus({ preventScroll: true }) }
   keep.forEach(([s, prop, saved]) => document.querySelectorAll(s).forEach((el, i) => { el[prop] = saved[i] || 0 }))
@@ -1453,7 +1580,8 @@ document.addEventListener('click', async (e) => {
   if (chat) { await openChat(chat); return }
   const arch = t.closest('[data-archive]')
   if (arch) { const key = openKey; closeScore(); await archive([key], arch.dataset.archive === 'restore'); return }
-  if (t.closest('#archived-toggle')) { view = view === 'archived' ? 'active' : 'archived'; filter = null; await pollNow(); renderAll(); return }
+  if (t.closest('#archived-toggle')) { view = view === 'archived' ? 'active' : 'archived'; filter = null; archiveShown = ARCHIVE_PAGE; await pollNow(); renderAll(); return }
+  if (t.closest('#archive-more')) { archiveShown += ARCHIVE_PAGE; await pollNow(); return }
   if (t.closest('#close')) return closeScore()
   const file = t.closest('[data-file]')
   if (file) { openFile = openFile === file.dataset.file ? null : file.dataset.file; openTranscript = null; renderScore({ force: true }); return }
@@ -1482,6 +1610,7 @@ document.addEventListener('click', async (e) => {
     const p = new URLSearchParams(location.search)
     if (filter) p.set('repo', filter); else p.delete('repo')
     history.replaceState(null, '', p.toString() ? '?' + p : location.pathname)
+    if (view === 'archived') { archiveShown = ARCHIVE_PAGE; await pollNow() }  // the archive is filtered on the server
     renderAll()
   }
 })
@@ -1571,7 +1700,7 @@ async function poll() {
       else { active.generated = data.generated; if (pendingScore) active = data }
     }
     if (view === 'archived') {
-      const res2 = await fetchBoard('/board.json?view=archived', archived && etags.archived)
+      const res2 = await fetchBoard(archiveUrl(), archived && etags.archived)
       if (res2.status === 403) { $('status').textContent = STALE_PAGE; return }
       if (res2.status === 304) archived.generated = new Date().toISOString()
       else {
@@ -1583,6 +1712,7 @@ async function poll() {
       }
     }
     if (openKey) await loadDetail(openKey)  // the score's own redraw below notices a new card
+    if (Date.now() - panelsAt > PANELS_EVERY_MS) refreshPanels()  // not awaited: the board never waits on it
     renderStatus()
     tickCache()  // before the early return below, so an unchanged board still gets fresh minutes
     if (!changed) stageTick()  // a changed board gets its tick from renderStage below
@@ -1620,6 +1750,11 @@ async function loop() {
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && parked) { parked = false; loop() } })
 $('stage-toggle').addEventListener('click', () => setStage(!stageCollapsed))
+document.addEventListener('input', (e) => {
+  if (e.target.id !== 'archive-q') return
+  clearTimeout(archiveTimer)
+  archiveTimer = setTimeout(() => { archiveQuery = e.target.value.trim(); archiveShown = ARCHIVE_PAGE; pollNow() }, 250)
+})
 setStage(stageSaved(), false)
 loop()
 </script>

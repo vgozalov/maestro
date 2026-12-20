@@ -405,8 +405,25 @@ class BoardTest(Workspace):
                          {"instructions": 1_000, "skills": 200, "hooks": 100, "tool_listings": 0})
         self.assertEqual((parts["tool_outputs"], parts["by_tool"]), (600, {"Bash": 500, "other": 100}))
         self.assertEqual(parts["system"], 3_000 - 1_300)  # the first call less what was added before it
-        self.assertEqual(card["context"]["first_total"], 3_000)
-        self.assertEqual(card["context"]["top_tools"], [["Bash", 500], ["other", 100]])
+        self.assertEqual(parts["unattributed"], 0)  # the last call (5 tokens) is smaller than the parts named
+        context = card["context"]
+        self.assertEqual((context["agents"], context["first_total"], context["last_total"]), (1, 3_000, 5))
+        self.assertEqual(context["parts"]["tool_outputs"], 600)
+        self.assertEqual(context["by_tool"], [["Bash", 500], ["other", 100]])
+
+    def test_the_run_adds_up_its_agents_context_and_counts_codex_apart(self):
+        rows = [{"provider": "claude", "context": {"first": 100, "last": 900, "peak": 950},
+                 "context_parts": {"system": 60, "tool_outputs": 500, "unattributed": 40, "by_tool": {"Bash": 300, "Read": 200}}},
+                {"provider": "claude", "context": {"first": 200, "last": 300, "peak": 300},
+                 "context_parts": {"system": 150, "hooks": 5, "tool_outputs": 50, "by_tool": {"Read": 50}}},
+                {"provider": "claude", "superseded": True, "context": {"first": 999, "last": 999, "peak": 999}},
+                {"provider": "chatgpt", "context": None}]
+        context = chief.run_context(rows)
+        self.assertEqual((context["agents"], context["codex_agents"], context["first_avg"], context["last_total"], context["peak"]), (2, 1, 150, 1_200, 950))
+        self.assertEqual({key: context["parts"][key] for key in ("system", "hooks", "tool_outputs", "unattributed")},
+                         {"system": 210, "hooks": 5, "tool_outputs": 550, "unattributed": 40})
+        self.assertEqual(context["by_tool"], [["Bash", 300], ["Read", 250]])
+        self.assertEqual(chief.run_context([{"provider": "chatgpt"}]), {"agents": 0, "codex_agents": 1})
 
     def test_cache_writes_and_reads_use_their_own_prices(self):
         usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 1_000_000,
@@ -898,7 +915,7 @@ class PruneStoreTest(Workspace):
 
 
 class DashboardLifecycleTest(Workspace):
-    """Phase 3: the running record, status and stop, stale code, read-only mode and the connection cap."""
+    """Phase 3: the running record, status and stop, and stale code."""
 
     def serve(self, *extra, script=SCRIPT):
         port = free_port()
@@ -950,22 +967,6 @@ class DashboardLifecycleTest(Workspace):
         self.assertTrue(chief.dashboard_health(port)["stale"])
         self.assertFalse(chief.dashboard_running(port), "the next chief run replaces it")
 
-    def test_a_read_only_dashboard_refuses_writes(self):
-        run = self.start(title="X")
-        _, port = self.serve("--read-only")
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as response:
-            page = response.read().decode()
-        self.assertIn("const READ_ONLY = true", page)
-        token = re.search(r'const TOKEN = "([^"]*)"', page).group(1)
-        request = urllib.request.Request(f"http://127.0.0.1:{port}/archive", data=json.dumps({"keys": [run.name]}).encode(), method="POST",
-                                         headers={"Content-Type": "application/json", "X-Chief-Dashboard": "1", "X-Chief-Token": token})
-        with self.assertRaises(urllib.error.HTTPError) as caught:
-            urllib.request.urlopen(request, timeout=10)
-        with caught.exception as error:
-            self.assertEqual(error.code, 403)
-            self.assertIn("read-only", error.read().decode())
-        self.assertTrue(chief.dashboard_status(port)["read_only"])
-
 
 class PanelsTest(Workspace):
     """Phase 4: panels running beside the dashboard find each other through ~/.chief/panels."""
@@ -985,18 +986,8 @@ class PanelsTest(Workspace):
         self.panel("shared", mode=0o666)
         self.panel("dead", pid=gone.pid)
         self.panel("remote", url="http://evil.example/")
-        self.panel("bad-open", open="rm -rf /")
         self.panel("chief-dashboard")
         self.assertEqual([panel["app"] for panel in chief.read_panels()], ["memory"])
-
-    def test_opening_a_panel_runs_its_command_and_returns_the_local_link_it_prints(self):
-        self.panel(open=[sys.executable, "-c", "print('Panel ready: http://127.0.0.1:8080/?login=abc123')"])
-        self.assertEqual(chief.open_panel("memory"), (200, {"url": "http://127.0.0.1:8080/?login=abc123"}))
-        self.panel(open=[sys.executable, "-c", "print('see https://evil.example/login')"])
-        self.assertEqual(chief.open_panel("memory")[0], 502)
-        self.panel()
-        self.assertEqual(chief.open_panel("memory"), (200, {"url": "http://127.0.0.1:8080/"}))
-        self.assertEqual(chief.open_panel("nope")[0], 404)
 
     def test_the_dashboard_announces_itself_and_lists_the_others(self):
         self.panel()
@@ -2050,6 +2041,14 @@ class DashboardServerTest(Workspace):
         self.assertFalse([name for name in full if name.startswith("_")])
         self.assertEqual(self.get("/run.json?key=nope", self.OK)[0], 404)
         self.assertEqual(self.get(f"/run.json?key={urllib.parse.quote(key)}")[0], 403)
+
+    def test_the_archive_page_matches_the_date_as_shown_and_the_checkout(self):
+        index = {"runs": [{"title": "A", "repo": "/w/a", "started": "2026-12-18T12:00:00Z"},
+                          {"title": "B", "repo": "/w/b", "started": "2026-12-18T12:00:00Z"},
+                          {"title": "C", "repo": "/w/a", "started": "2026-11-02T12:00:00Z"}]}
+        self.assertEqual([card["title"] for card in chief.board_page(index, "18 dec")["runs"]], ["A", "B"])
+        page = chief.board_page(index, "", 1, 0, "/w/a")
+        self.assertEqual(([card["title"] for card in page["runs"]], page["total"]), (["A"], 2))
 
     def test_the_archive_is_searched_and_paged_on_the_server(self):
         runs = [self.start(title=title) for title in ("Rate limits for checkout", "Docs typo", "Checkout retries")]
