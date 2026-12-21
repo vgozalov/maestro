@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.1 (2026-12-21)
+
+### Dashboard: subagents show again, and show when they finish
+
+Claude Code 2.1.353 changed how it writes subagent transcripts, and the dashboard showed only the chief row of a run.
+
+- A subagent's transcript can now start with another record (a queued command) before the brief. The run tag is read from the first user message, not the first line, so subagents are listed again, including a brief written after the dashboard first read the file.
+- A subagent can now finish by handing its report back through a tool call, which leaves that call's result as the last record. An agent is done when its reply ended its turn or when Claude Code marked it `finished` in its `.meta.json`; the handed-back report is shown and its verdict read.
+- The dashboard store's schema version is now 6, so transcripts it already read are read again (saved cards are kept), and `DASHBOARD_VERSION` is now 11, so a running dashboard is replaced.
+
 ## 1.3.0 (2026-12-21)
 
 ### Guided testing

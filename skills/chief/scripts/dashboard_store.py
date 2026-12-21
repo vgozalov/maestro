@@ -16,7 +16,7 @@ import re
 import sqlite3
 import threading
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 CHECK_BYTES = 256  # bytes before the offset whose checksum proves the file was only appended to
 RUN_TOKEN = re.compile(r"\d{8}-\d{4}[A-Za-z0-9-]*")  # a run id, or the start of one
 RUNS_MARK = "/.chief/runs/"
@@ -177,8 +177,8 @@ class Store:
                 rows.append((line_no,) + tuple(found["record"][field] for field in RECORD_FIELDS))
             at = (found.get("record") or {}).get("at", found.get("at"))
             parts.extend((line_no, at, part, ref, name, chars) for part, ref, name, chars in found.get("context") or ())
-            if line_no == 0:
-                state["head_ok"], state["head"] = int(bool(found.get("head_ok"))), found.get("head")
+            if "head_ok" in found and state["head_ok"] is None:  # the first line that offers one gives the head
+                state["head_ok"], state["head"] = int(bool(found["head_ok"])), found.get("head")
             for key in ("last_text", "custom_title", "ai_title"):
                 if found.get(key):
                     state[key] = found[key]

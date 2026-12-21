@@ -66,7 +66,7 @@ BUCKET_SECONDS = 600  # spend is kept in 10-minute buckets for the sparkline and
 VERDICT = re.compile(r"^\W*(?:status\W*)?(DONE_WITH_CONCERNS|DONE|BLOCKED|FAILED|NEEDS_CONTEXT|APPROVED|CHANGES(?:_REQUESTED)?)\b", re.I)
 DEFAULT_DAYS = 14
 DASHBOARD_APP = "chief-dashboard"
-DASHBOARD_VERSION = 10  # a running dashboard older than this is replaced by the next run
+DASHBOARD_VERSION = 11  # a running dashboard older than this is replaced by the next run
 DEFAULT_PORT = int(os.environ.get("CHIEF_DASHBOARD_PORT") or 8765)
 COLLECT_SECONDS = 3  # the collector rebuilds the board this often; a request serves its last build
 INDEX_AGENT_KEYS = ("id", "kind", "role", "provider", "model", "status", "superseded", "cost_usd")  # what the board's index keeps per agent; /run.json has the rest
@@ -375,6 +375,7 @@ def unreadable_row(agent_id, provider, role, error, task="-", description=""):
 # ---- Claude agents, from Claude Code's transcripts ----------------------------------------
 
 SESSION_ID = re.compile(r"^[A-Za-z0-9-]{1,80}$")
+HANDBACK_TOOL = "SubagentHandback"  # how a subagent hands its report to its caller, ending its run
 SESSION_MARKERS = ("chief-run.py start", "chief-run.py phase")  # a main session is the chief's when it ran either; a resumed one only runs phase
 
 
@@ -519,7 +520,7 @@ def context_facts(entry, message):
 
 def transcript_facts(text, line_no):
     """What one transcript line holds for the board: its record (a user or assistant entry), the reply text, the
-    chat title and folder, and whether the chief's script ran in it. The first line also gives the brief's opening,
+    chat title and folder, and whether the chief's script ran in it. A user record also gives its opening: the first one,
     where the run tag is. Lines that are not JSON objects hold nothing but the marker."""
     found = {"ours": any(marker in text for marker in SESSION_MARKERS)}
     try:
@@ -530,12 +531,12 @@ def transcript_facts(text, line_no):
     found["parsed"] = True
     if not isinstance(entry, dict):
         return found
-    if line_no == 0:
+    kind = entry.get("type")
+    if kind == "user":  # the store keeps the first: the brief, which a record such as a queued command may precede
         try:
             found["head_ok"], found["head"] = True, prompt_text(entry)[:600]
         except (AttributeError, TypeError):
             found["head_ok"] = False
-    kind = entry.get("type")
     if kind in ("custom-title", "ai-title"):
         value = entry.get("customTitle" if kind == "custom-title" else "aiTitle")
         if isinstance(value, str) and value.strip():
@@ -564,6 +565,10 @@ def transcript_facts(text, line_no):
             reply = prompt_text(entry).strip()
         except (AttributeError, TypeError):
             reply = ""
+        handback = [block.get("input", {}).get("message") for block in message.get("content") or []
+                    if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == HANDBACK_TOOL
+                    and isinstance(block.get("input"), dict)]
+        reply = next((text.strip() for text in handback if isinstance(text, str) and text.strip()), reply)  # a subagent's report
         if reply:
             found["last_text"] = reply[-6000:]
     stamp, model, msg_id, stop = entry.get("timestamp"), message.get("model") if is_message else None, \
@@ -751,10 +756,20 @@ def context_parts(rows, first, start=None, end=None, last=None):
     return tokens
 
 
+def meta_stamp(path):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
 def subagent_summary(store, path, prices, price_key):
-    """(summary, mtime) of a subagent transcript whose brief carries a run tag, or (None, mtime)."""
+    """(summary, mtime) of a subagent transcript whose brief carries a run tag, or (None, mtime). A subagent is done
+    when its last reply ended its turn, or when Claude Code marked it finished in its .meta.json (one that hands its
+    report back through a tool call ends on that call's result)."""
     file = store.sync(path, transcript_facts)
-    key = (path, file["version"], price_key)
+    meta_path = path[: -len(".jsonl")] + ".meta.json"
+    key = (path, file["version"], meta_stamp(meta_path), price_key)
     if key not in _SUMMARIES:
         tag = RUN_TAG.search(file["head"] or "") if file["head_ok"] else None
         summary = None
@@ -763,8 +778,10 @@ def subagent_summary(store, path, prices, price_key):
             summary["report"] = (file["last_text"] or "")[-6000:]
             measured = summary["context"] or {}
             summary["context_parts"] = context_parts(store.context(path), measured.get("first"), last=measured.get("last"))
-            meta = read_json(path[: -len(".jsonl")] + ".meta.json", {}) or {}
+            meta = read_json(meta_path, {}) or {}
             meta = meta if isinstance(meta, dict) else {}
+            if meta.get("finished") is True and not summary["done"]:
+                summary.update(done=True, ended=summary["last_at"])
             summary.update(tag_run=tag.group(1), task=tag.group(2) or "-", role=tag.group(3) or meta.get("agentType") or "agent",
                            description=meta.get("description") or "")
         remember(_SUMMARIES, key, summary)

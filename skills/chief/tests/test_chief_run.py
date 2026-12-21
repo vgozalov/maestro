@@ -461,6 +461,65 @@ class BoardTest(Workspace):
         card = next(item for item in self.board()["runs"] if item["id"] == run.name)
         self.assertEqual([(a["role"], a["task"]) for a in card["agents"] if a["id"] != "chief"], [("implement", "2")])
 
+    def queued(self, name, run, brief_later=False):
+        """A subagent transcript as Claude Code writes it since 2.1.353: a queued command first, then the brief."""
+        path = self.projects / f"agent-{name}.jsonl"
+        lines = [{"type": "attachment", "isSidechain": True, "timestamp": "2026-11-12T10:00:00.000Z",
+                  "attachment": {"type": "queued_command", "prompt": "/maestro:chief do the thing"}},
+                 {"type": "user", "isSidechain": True, "timestamp": "2026-11-12T10:00:01.000Z",
+                  "message": {"role": "user", "content": f"Run: {run}   Task: 3   Role: plan-review\nReview it."}}]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines[:1 if brief_later else 2]))
+        return path, lines[1:] if brief_later else []
+
+    def hand_back(self, name, path, report="APPROVED. Two nits.", finished=True):
+        lines = [{"type": "assistant", "isSidechain": True, "timestamp": "2026-11-12T10:02:00.000Z",
+                  "message": {"id": f"m{name}", "model": "claude-opus-5-5", "role": "assistant", "stop_reason": "tool_use",
+                              "usage": {"input_tokens": 10, "output_tokens": 10},
+                              "content": [{"type": "tool_use", "id": "t1", "name": "SubagentHandback", "input": {"message": report}}]}},
+                 {"type": "user", "isSidechain": True, "timestamp": "2026-11-12T10:02:01.000Z",
+                  "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "delivered"}]}}]
+        with open(path, "a") as handle:
+            handle.write("".join(json.dumps(line) + "\n" for line in lines))
+        meta = {"agentType": "maestro:reviewer", "description": "Review the plan", "model": "opus"}
+        (self.projects / f"agent-{name}.meta.json").write_text(json.dumps({**meta, "finished": True} if finished else meta))
+
+    def test_a_brief_after_a_queued_command_still_tags_the_subagent(self):
+        run = self.start(title="Queued")
+        path, _ = self.queued("q1", run)
+        self.hand_back("q1", path, finished=False)
+        agents = [a for a in self.board()["runs"][0]["agents"] if a["id"] != "chief"]
+        self.assertEqual([(a["role"], a["task"], a["description"]) for a in agents], [("plan-review", "3", "Review the plan")])
+
+    def test_a_brief_written_after_the_first_read_is_still_found(self):
+        run = self.start(title="Late brief")
+        path, rest = self.queued("q2", run, brief_later=True)
+        self.assertEqual([a["id"] for a in self.board()["runs"][0]["agents"] if a["id"] != "chief"], [])
+        with open(path, "a") as handle:
+            handle.write("".join(json.dumps(line) + "\n" for line in rest))
+        self.assertEqual([a["role"] for a in self.board()["runs"][0]["agents"] if a["id"] != "chief"], ["plan-review"])
+
+    def test_a_subagent_that_handed_its_report_back_is_done(self):
+        run = self.start(title="Handback")
+        path, _ = self.queued("q3", run)
+        self.hand_back("q3", path)
+        agent = next(a for a in self.board()["runs"][0]["agents"] if a["id"] != "chief")
+        self.assertEqual(agent["status"], "done")
+        self.assertEqual(agent["verdict"], "APPROVED")
+        self.assertIn("Two nits", agent["report"])
+        self.assertEqual(agent["ended"], "2026-11-12T10:02:01.000Z")
+
+    def test_a_subagent_not_yet_marked_finished_is_not_done(self):
+        run = self.start(title="Not yet")
+        path, _ = self.queued("q4", run)
+        self.hand_back("q4", path, finished=False)
+        agent = next(a for a in self.board()["runs"][0]["agents"] if a["id"] != "chief")
+        self.assertNotEqual(agent["status"], "done")
+        self.assertIsNone(agent["ended"])
+        (self.projects / "agent-q4.meta.json").write_text(json.dumps({"agentType": "maestro:reviewer", "finished": True}))
+        os.utime(self.projects / "agent-q4.meta.json", ns=(1, 1))  # a meta file rewritten in place is still seen
+        agent = next(a for a in self.board()["runs"][0]["agents"] if a["id"] != "chief")
+        self.assertEqual(agent["status"], "done")
+
     def test_a_running_codex_job_whose_process_is_gone_shows_stopped(self):
         run = self.start(title="X")
         self.codex_record(run, "ghost", status="running", pid=99999999, ended=None, usage=None)
