@@ -13,7 +13,7 @@ What gets installed:
 | `wrap-up`, `create-sprint` | Session wrap-up, and a verification sprint from a plan. |
 | `guided-testing` | Scripted checks against a real service's sandbox that a person runs in their own terminal with their own credentials, collected into one results file. Page steps test a service's embedded components in a local page (they need `python3`). |
 
-Release: `v1.3.1`. Use the tag in every command below so the skills, the agent and the scripts match.
+Release: `v1.3.2`. Use the tag in every command below so the skills, the agent and the scripts match.
 
 ## 1. Ask the user, once
 
@@ -38,16 +38,16 @@ Python must be 3.8 or newer. Missing `git`, `python3`, `npx` or `claude`: stop a
 Project scope, from the repo root:
 
 ```bash
-npx -y skills@1.7.2 add vgozalov/maestro#v1.3.1 -a claude-code -a codex -y
+npx -y skills@1.7.2 add vgozalov/maestro#v1.3.2 -a claude-code -a codex -y
 ```
 
 Every project:
 
 ```bash
-npx -y skills@1.7.2 add vgozalov/maestro#v1.3.1 -g -a claude-code -a codex -y
+npx -y skills@1.7.2 add vgozalov/maestro#v1.3.2 -g -a claude-code -a codex -y
 ```
 
-If the project lists its skills in `.agents/skills.txt`, add the line `vgozalov/maestro#v1.3.1 *` there instead and run `curl -fsSL https://raw.githubusercontent.com/vgozalov/maestro/v1.3.1/install.sh | bash` (add `-s -- --global` for every project).
+If the project lists its skills in `.agents/skills.txt`, add the line `vgozalov/maestro#v1.3.2 *` there instead and run `curl -fsSL https://raw.githubusercontent.com/vgozalov/maestro/v1.3.2/install.sh | bash` (add `-s -- --global` for every project).
 
 Check: `.claude/skills/chief/SKILL.md` exists (globally: `~/.claude/skills/chief/SKILL.md`). Call that skills folder `<skills>` below.
 
@@ -69,7 +69,7 @@ codex plugin marketplace upgrade maestro     # later, to update
 The skills CLI installs skills, not agents, so fetch the agent file:
 
 ```bash
-mkdir -p .claude/agents && curl -fsSL https://raw.githubusercontent.com/vgozalov/maestro/v1.3.1/agents/chief.md -o .claude/agents/chief.md
+mkdir -p .claude/agents && curl -fsSL https://raw.githubusercontent.com/vgozalov/maestro/v1.3.2/agents/chief.md -o .claude/agents/chief.md
 # every project instead: mkdir -p ~/.claude/agents && curl ... -o ~/.claude/agents/chief.md
 ```
 
