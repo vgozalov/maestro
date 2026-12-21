@@ -345,6 +345,20 @@ def claude_pid(start=None):
     return pid, chain
 
 
+def is_headless(environ, chain):
+    """True for a `claude -p` / `--print` run, which no person attends and which an async Stop hook
+    would keep alive and beating. Claude Code gives its hooks CLAUDE_CODE_SESSION_ATTENDED, 0 under -p
+    and 1 in a chat (the terminal, the VS Code extension); when that is missing, the claude process's
+    own command line (the last of the chain) says -p or --print."""
+    attended = environ.get("CLAUDE_CODE_SESSION_ATTENDED")
+    if attended in ("0", "1"):
+        return attended == "0"
+    tokens = (chain[-1][1] if chain else "").split()
+    if not any("claude" in token for token in tokens[:2]):  # the binary, or node and its claude script
+        return False
+    return any(token in ("-p", "--print") for token in tokens[1:])
+
+
 def parent_gone(pid):
     """True only when Claude Code is certainly gone: no such process, or this timer was adopted by init."""
     try:
@@ -469,6 +483,9 @@ def _arm(hook):
     if not (isinstance(session_id, str) and session_id and isinstance(transcript, str) and transcript):
         return 0
     import math
+    chosen, chain = claude_pid()
+    if is_headless(os.environ, chain):
+        return 0
     unit = unit_seconds()
     time.sleep(unit / 30)  # the transcript's last lines are still being written when Stop fires
     path = state_path(session_id)
@@ -487,7 +504,6 @@ def _arm(hook):
     beats = old.get("beats") if isinstance(old.get("beats"), int) else 0
     if fired is None or _person_follows(_after(entries, fired)):
         beats = 0
-    chosen, chain = claude_pid()
     where = f"claude_pid={chosen} chain={json.dumps(chain)}"  # on every line a timer writes, so once per timer
     if beats >= math.ceil(numbers["heartbeat_max_hours"] * 60 / numbers["heartbeat_idle_minutes"]) + 1:
         _log(session_id, f"cap beats={beats} {where}")

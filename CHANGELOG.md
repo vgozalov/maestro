@@ -6,7 +6,7 @@
 
 - The main chat's prompt cache lasts about an hour. From 2026-12-14 to 12-20 the author's chats made 79 cold returns (a request that rebuilt the whole prompt after the cache had expired), about $187 at API prices.
 - A Stop hook (`scripts/cache-heartbeat.py`, `"asyncRewake": true`) keeps the cache warm: after a turn on a context of over `heartbeat_min_context_tokens` (default 50000), in sessions on the 1-hour cache only, it wakes the idle chat after `heartbeat_idle_minutes` (default 50) with one line asking for a reply of `.`, and repeats that until `heartbeat_max_hours` (default 8). A SessionEnd hook (`--disarm`) stops it; the newest turn's timer replaces any older one.
-- The numbers live in `~/.chief/settings.json`; `"heartbeat": false` turns it off. `~/.chief/heartbeat/audit.log` gets one line for each beat, for a beat that found the cache expired, and for each time a timer gives up (`stand_down`, `deadline`, `cap`, `off`, `parent_gone`), with the parent process chain; turns that arm nothing are not logged. Claude Code only: Codex gets no hooks.
+- The numbers live in `~/.chief/settings.json`; `"heartbeat": false` turns it off. `~/.chief/heartbeat/audit.log` gets one line for each beat, for a beat that found the cache expired, and for each time a timer gives up (`stand_down`, `deadline`, `cap`, `off`, `parent_gone`), with the parent process chain; turns that arm nothing are not logged. Headless (`claude -p`) runs are never armed. Claude Code only: Codex gets no hooks.
 - `token-report.py --cold [--days N]` lists the main chat's cold returns by the gap before them (`first`, `<55m`, `55m-2h`, `2h-8h`, `>8h`) with their cost and the cost had the cache been warm, the wake cause of the `55m-8h` ones, and what the beats cost.
 
 ## 1.3.2 (2026-12-21)

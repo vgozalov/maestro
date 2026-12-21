@@ -27,6 +27,14 @@ NUM = {"heartbeat": True, "heartbeat_min_context_tokens": 50000, "heartbeat_idle
 _uuid = iter(range(1, 100000))
 
 
+def setUpModule():
+    """The timer asks Claude Code whether a person is attending; fix the answer so a test run under
+    claude -p (or inside a chat) behaves the same."""
+    patcher = unittest.mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ATTENDED": "1"})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
 def iso(when):
     return datetime.fromtimestamp(when, timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -492,6 +500,41 @@ class TimerTest(unittest.TestCase):
 
     def typed(self, ts, kind):
         return dict(prompt(ts), origin={"kind": kind})
+
+    def test_a_headless_session_is_never_armed_by_the_attended_flag(self):
+        """Live: claude -p gives its hooks CLAUDE_CODE_SESSION_ATTENDED=0, a chat gives 1."""
+        transcript = self.idle_transcript(49.5, 0.05)  # would beat at once if armed
+        env = dict(self.env(0.05), CLAUDE_CODE_SESSION_ATTENDED="0")
+        with open(self.hook_file(self.hook(transcript))) as stdin:
+            done = subprocess.run([sys.executable, "-B", str(SCRIPT)], stdin=stdin, capture_output=True, text=True, env=env, timeout=20)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+        self.assertFalse(os.path.exists(self.state_file()))
+        self.assertEqual(self.audit_lines(), [])
+
+    def test_a_headless_session_is_never_armed_by_the_command_line(self):
+        """Without the flag the claude process's own command line says -p or --print."""
+        transcript = self.idle_transcript(49.5, 0.05)
+        for command in ("claude -p Reply only: ok --resume abc", "/x/native-binary/claude --print hi", "node /x/claude-code/cli.js -p hi"):
+            env = {"CHIEF_HOME": self.home, "MAESTRO_HEARTBEAT_UNIT_SECONDS": "0.05"}
+            with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(hb, "claude_pid", return_value=(7, [[7, command]])), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                os.environ.pop("CLAUDE_CODE_SESSION_ATTENDED", None)
+                self.assertEqual(hb.arm(self.hook(transcript)), 0, command)
+            self.assertEqual(err.getvalue(), "", command)
+            self.assertFalse(os.path.exists(self.state_file()), command)
+
+    def test_the_headless_rule(self):
+        for environ, command, expected in (
+                ({"CLAUDE_CODE_SESSION_ATTENDED": "0"}, "claude --model haiku", True),
+                ({"CLAUDE_CODE_SESSION_ATTENDED": "1"}, "claude -p hi", False),  # the flag is the answer when there is one
+                ({}, "claude -p hi", True),
+                ({}, "claude --print hi", True),
+                ({}, "claude --model haiku", False),
+                ({}, "claude --output-format stream-json --input-format stream-json", False),  # the VS Code extension
+                ({}, "python3 -B -m unittest -p x", False),  # not claude
+                ({}, "", False)):
+            self.assertEqual(hb.is_headless(environ, [[1, command]]), expected, (environ, command))
+        self.assertFalse(hb.is_headless({}, []))
 
     def test_beats_after_idle_with_exact_line(self):
         unit = 0.05
