@@ -35,7 +35,8 @@ COLD_WRITE = 20_000
 BEAT_MARKER = "maestro heartbeat: keeping the prompt cache warm."
 GAPS = [("<55m", 55), ("55m-2h", 120), ("2h-8h", 480), (">8h", None)]
 CAUSES = ("typed", "background task", "heartbeat", "hook", "other")
-COLD_HINTS = ('"assistant"', '"human"', "task-notification", "hook_", "stop_hook_summary", "maestro heartbeat")
+COLD_HINTS = ('"assistant"', '"human"', "task-notification", "hook_", "stop_hook_summary", "maestro heartbeat",
+              "queued_command", '"peer"')
 
 
 def load_chief_run():
@@ -190,11 +191,11 @@ def wake_marks(entry):
     attachment = entry.get("attachment")
     attachment_type = attachment.get("type") if isinstance(attachment, dict) else None
     marks = set()
-    if kind == "human":
+    if kind == "human" or attachment_type == "queued_command":
         marks.add("typed")
     elif any(text.lstrip().startswith(BEAT_MARKER) for text in entry_texts(entry)):
         marks.add("heartbeat")
-    if kind == "task-notification":
+    if kind in ("task-notification", "peer"):
         marks.add("background task")
     if (isinstance(attachment_type, str) and attachment_type.startswith("hook_")) or (
             entry.get("type") == "system" and entry.get("subtype") == "stop_hook_summary"):

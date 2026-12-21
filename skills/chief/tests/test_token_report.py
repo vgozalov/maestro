@@ -190,6 +190,22 @@ class ColdReturnsTest(unittest.TestCase):
                                 self.price, self.prices)
         self.assertEqual(sum(bucket["count"] for bucket in late["buckets"].values()), 0)
 
+    def test_cold_queued_command_counts_as_typed_and_peer_as_background_task(self):
+        t = self.t
+        queued = json.dumps({"type": "attachment", "timestamp": stamp(t + timedelta(minutes=69)), "isSidechain": False,
+                             "attachment": {"type": "queued_command"}})
+        self.write([
+            request(t, "r1", 60_000, 0),
+            queued,
+            request(t + timedelta(minutes=70), "r2", 0, 60_000),
+            user(t + timedelta(minutes=139), "handed back", "peer"),
+            request(t + timedelta(minutes=140), "r3", 0, 60_000),
+        ])
+        causes = self.scan()["causes_55m_8h"]
+        self.assertEqual(causes["typed"]["count"], 1)
+        self.assertEqual(causes["background task"]["count"], 1)
+        self.assertEqual(causes["other"]["count"], 0)
+
     def test_cold_cli_prints_the_section(self):
         t = self.t
         self.write([request(t, "r1", 60_000, 0), request(t + timedelta(minutes=70), "r2", 1_000, 90_000)])
