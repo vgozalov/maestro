@@ -53,6 +53,23 @@ def warm(ts=T0, read=70000, write=500, w1h=500, mid="m1"):
     return req(ts, mid, read, write, w1h)
 
 
+def real_wake(ts):
+    """The beat's wake as the interactive session wrote it in the live trial: a queue-operation enqueue
+    holding the text, then the user line with origin task-notification wrapping the beat line."""
+    text = ('<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\n'
+            'Stop hook blocking error from command "Stop": ' + hb.BEAT_LINE + '\n\n</system-reminder>')
+    return [{"type": "queue-operation", "operation": "enqueue", "timestamp": iso(ts), "content": text},
+            {"type": "user", "uuid": f"u{next(_uuid)}", "timestamp": iso(ts + 0.0001), "message": {"role": "user", "content": text},
+             "origin": {"kind": "task-notification", "producer": "session-task"}, "promptSource": "system"}]
+
+
+def headless_wake(ts):
+    """The same wake under claude -p: no origin, the hook's feedback with a lead-in and a trailer."""
+    text = ('Stop hook feedback:\n[python3 -B "/x/scripts/cache-heartbeat.py"]: ' + hb.BEAT_LINE +
+            '\n\nThis hook comes from the maestro@inline plugin.')
+    return {"type": "user", "uuid": f"u{next(_uuid)}", "timestamp": iso(ts), "message": {"role": "user", "content": text}, "isMeta": True}
+
+
 class ReadingTest(unittest.TestCase):
     def test_newest_request_skips_synthetic_queue_and_sidechain(self):
         side = req(T0 + 9 * U, "side", 1, 1, 1)
@@ -344,6 +361,25 @@ class BeatTurnTest(unittest.TestCase):
             self.assertFalse(hb.beat_turn([wake, later], T0, "."), kind)
         self.assertTrue(hb.beat_turn([wake, self.origin(prompt(T0 + 2 * U), "peer")], T0, "ok"))
         self.assertTrue(hb.beat_turn([self.origin(prompt(T0 + 0.5 * U), "human"), wake], T0, "ok"))  # before the wake
+
+    def test_the_real_interactive_wake_is_the_beat_not_a_task_that_finished(self):
+        wake = real_wake(T0 + 1 * U)
+        self.assertFalse(hb._person_follows(wake))
+        self.assertTrue(hb.beat_turn(wake, T0, "ok"))
+        self.assertFalse(hb._person_before_beat(wake + [warm(T0 + 2 * U, mid="m2")], T0))
+        self.assertTrue(hb.beat_turn([*wake, warm(T0 + 2 * U, mid="m2")], T0, "ok"))
+
+    def test_a_real_task_notification_without_the_beat_line_still_ends_the_beat_turn(self):
+        done = dict(prompt(T0 + 2 * U, "<task-notification>done</task-notification>"), origin={"kind": "task-notification"})
+        self.assertTrue(hb._person_follows([done]))
+        self.assertFalse(hb.beat_turn([*real_wake(T0 + 1 * U), done], T0, "."))
+        self.assertTrue(hb._person_before_beat([done, *real_wake(T0 + 3 * U)], T0))
+
+    def test_the_headless_wake_form_is_the_beat(self):
+        wake = headless_wake(T0 + 1 * U)
+        self.assertFalse(hb._person_follows([wake]))
+        self.assertTrue(hb.beat_turn([wake], T0, "ok"))
+        self.assertFalse(hb.beat_turn([wake, self.origin(prompt(T0 + 2 * U), "human")], T0, "."))
 
     def test_the_dot_reply_counts_only_when_there_is_no_wake_entry(self):
         self.assertTrue(hb.beat_turn([prompt(T0 + 1 * U)], T0, " .\n"))
@@ -682,6 +718,47 @@ class TimerTest(unittest.TestCase):
         state = self.state()
         self.assertAlmostEqual(state["since"], hb.parse_time(done["timestamp"]), places=3)
         self.assertEqual(state["beats"], 1)  # reset to 0, then this timer's own beat
+
+    def real_chain_transcript(self, unit, now, fired):
+        entries = [prompt(now - 100 * unit), warm(now - 99.9 * unit), *real_wake(fired + 0.5 * unit), warm(fired + 1.0 * unit, mid="m2")]
+        return self.transcript(entries)
+
+    def test_beats_count_up_through_the_real_wake_entries(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 45 * unit
+        self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=3)
+        self.assertEqual(self.run_script(self.hook(self.real_chain_transcript(unit, now, fired), last="."), unit)[0], 2)
+        state = self.state()
+        self.assertEqual(state["beats"], 4)
+        self.assertAlmostEqual(state["since"], now - 100 * unit, places=3)
+
+    def test_the_cap_stops_a_chain_of_real_wakes(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 45 * unit
+        self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=11)  # ceil(8 * 60 / 50) + 1
+        self.assertEqual(self.run_script(self.hook(self.real_chain_transcript(unit, now, fired), last="."), unit), (0, ""))
+        self.assertIn(" s1 cap ", self.audit_lines()[0])
+
+    def test_the_deadline_stops_a_chain_of_real_wakes(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 45 * unit
+        self.put_state(since=now - 479 * unit, beat_fired_at=fired, beats=2)
+        self.assertEqual(self.run_script(self.hook(self.real_chain_transcript(unit, now, fired), last="."), unit), (0, ""))
+        self.assertIn(" s1 deadline ", self.audit_lines()[0])
+        self.assertEqual(self.state()["beats"], 2)
+
+    def test_the_headless_wake_chain_counts_too(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 45 * unit
+        transcript = self.transcript([prompt(now - 100 * unit), warm(now - 99.9 * unit), headless_wake(fired + 0.5 * unit),
+                                      warm(fired + 1.0 * unit, mid="m2")])
+        self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=3)
+        self.assertEqual(self.run_script(self.hook(transcript, last="."), unit)[0], 2)
+        self.assertEqual(self.state()["beats"], 4)
 
     def test_no_earlier_beat_means_a_fresh_since_and_zero_beats(self):
         unit = 0.05

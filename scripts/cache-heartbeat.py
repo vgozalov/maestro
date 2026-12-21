@@ -373,10 +373,18 @@ def _after(entries, when):
     return [entry for entry in entries if (_line_time(entry) or 0) > when]
 
 
+def _is_person(entry):
+    """A typed message or a finished background task. Claude Code files the beat's own wake as a
+    task-notification too, with the beat line in it: that is the beat, not a task that finished."""
+    if entry.get("type") != "user" or not isinstance(entry.get("origin"), dict):
+        return False
+    kind = entry["origin"].get("kind")
+    return kind == "human" or (kind in WAKE_KINDS and not _has_beat_line(entry))
+
+
 def _person_follows(entries):
     """A typed message or a finished background task: the user is (still) there."""
-    return any(entry.get("type") == "user" and isinstance(entry.get("origin"), dict)
-               and entry["origin"].get("kind") in WAKE_KINDS for entry in entries)
+    return any(_is_person(entry) for entry in entries)
 
 
 def _is_typed(entry):
