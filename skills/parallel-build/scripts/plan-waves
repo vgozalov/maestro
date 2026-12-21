@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Check a parallel-plans plan's waves, or work them out when the plan has none.
+
+Usage: plan-waves PLAN_FILE [--max 4] [--json]
+
+The plan's own layout (its `Wave ...:`, `Integration ...:` and `Final ...:` lines, bulleted or bold too) is the design
+and is kept: the script only splits a wave where running its tasks together is unsafe, and
+says why. A `(serial)` line runs its tasks one at a time; on a `(parallel)` line, the first `Tasks ...` list
+runs together and anything after a `;` or "then" runs after it. Text in parentheses is prose. Tasks are parsed the
+way ownership-check parses them: `### Task <N>:` headings, the backticked tokens on each
+`**Owns:**` line and on the `Frozen during waves:` line. Within a wave, a task waits when:
+
+  - its Owns overlap another's (`*` and `**` match across `/`, `[ ] ?` are literal, as in
+    ownership-check; unsure counts as overlap);
+  - it has no Owns line, owns a frozen path or is the final verification (it then runs alone);
+  - the wave already holds --max tasks.
+
+Interface hand-offs are the plan writer's call, made when the layout was designed; the script
+does not second-guess them. A task the layout leaves out runs alone, before the first wave
+holding a higher-numbered task. A plan without a layout is serial, as parallel-plans intends.
+
+Exit 0 (the layout is safe as written, or there is none), 1 (waves were split or tasks were
+missing from the layout: the printed waves are the ones to run), 2 (usage error, no tasks).
+"""
+import argparse
+import json
+import re
+import sys
+
+TASK = re.compile(r"^### Task (\d+[a-z]?)\s*:\s*(.*)")
+TICKS = re.compile(r"`([^`]+)`")
+WAVE_LINE = re.compile(r"^(?:Wave\s+\S+|Integration|Final)\b([^:]*):(.*)$", re.IGNORECASE)
+NUMBERS = re.compile(r"Tasks?\s+(\d+[a-z]?(?:\s*[\u2013-]\s*\d+)?(?:\s*(?:,|\band\b|&)\s*\d+[a-z]?(?:\s*[\u2013-]\s*\d+)?)*)",
+                     re.IGNORECASE)
+RANGE = re.compile(r"(\d+[a-z]?)(?:\s*[\u2013-]\s*(\d+))?")
+PARENS = re.compile(r"\([^()]*\)")
+WILD = re.compile(r"\*")
+
+
+def layout_numbers(text, first_only):
+    """Task ids named by `Task(s) ...` lists in text; with first_only, the first list alone."""
+    found = NUMBERS.findall(text)
+    numbers = []
+    for listing in found[:1] if first_only else found:
+        for first, last in RANGE.findall(listing):
+            if last and first.isdigit() and int(last) > int(first):
+                numbers += [str(n) for n in range(int(first), int(last) + 1)]
+            else:
+                numbers.append(first)
+    return numbers
+
+
+def layout_parts(text, parallel):
+    """A layout line's task ids as groups that run one after another. Parenthesised text is prose;
+    `;`, "then" and arrows separate groups. A parallel line's first group is its first list only."""
+    while PARENS.search(text):
+        text = PARENS.sub("", text)
+    text = re.sub(r"\s*(?:\u2192|->)\s*(?=\d)", "; Task ", text)
+    pieces = re.split(r";|\bthen\b", text)
+    parts = [layout_numbers(piece, parallel and index == 0) for index, piece in enumerate(pieces)]
+    return [part for part in parts if part]
+
+
+def order(task_id):
+    digits = re.match(r"\d+", task_id)
+    return (int(digits.group(0)) if digits else 0, task_id)
+
+
+def parse(text):
+    """(tasks, frozen globs, layout lines) from the plan's text."""
+    tasks, frozen, layout, current = [], [], [], None
+    for line in text.splitlines():
+        heading = TASK.match(line)
+        if heading:
+            current = {"n": heading.group(1), "title": heading.group(2).strip(), "owns": None}
+            tasks.append(current)
+            continue
+        if line.startswith("## ") or line.startswith("### "):
+            current = None
+        if "Frozen during waves:" in line:
+            frozen += TICKS.findall(line.split("Frozen during waves:", 1)[1])
+        if current is None:
+            wave = WAVE_LINE.match(re.sub(r"^[-*+]\s+", "", line.strip()).replace("**", ""))
+            if wave:
+                parts = layout_parts(wave.group(2), "parallel" in wave.group(1).lower())
+                if parts:
+                    layout.append({"parallel": "parallel" in wave.group(1).lower(), "parts": parts})
+            continue
+        if line.startswith("**Owns:**"):
+            current["owns"] = TICKS.findall(line)
+    return tasks, frozen, layout
+
+
+def prefix(glob):
+    match = WILD.search(glob)
+    return glob[:match.start()] if match else glob
+
+
+def glob_regex(glob):
+    """ownership-check's matching: `*` and `**` match anything, `/` included; nothing else is special."""
+    return re.compile("^" + ".*".join(re.escape(piece) for piece in re.split(r"\*+", glob)) + "$")
+
+
+def overlap(a, b):
+    """True when two Owns globs may name a common path; unsure counts as overlap."""
+    if a == b or glob_regex(a).match(b) or glob_regex(b).match(a):
+        return True
+    if WILD.search(a) and WILD.search(b):
+        pa, pb = prefix(a), prefix(b)
+        return pa.startswith(pb) or pb.startswith(pa)
+    return False
+
+
+def owns_overlap(x, y):
+    return any(overlap(a, b) for a in x or [] for b in y or [])
+
+
+def alone_reason(task, frozen):
+    if not task["owns"]:
+        return "no backticked path on an Owns line"
+    if frozen and owns_overlap(task["owns"], frozen):
+        return "owns a frozen path"
+    if re.match(r"final verification\b", task["title"], re.IGNORECASE):
+        return "final verification"
+    return None
+
+
+def split(group, frozen, limit, notes):
+    """Split one designed parallel wave into safe waves, keeping the plan's order."""
+    waves = []
+    for task in group:
+        alone = alone_reason(task, frozen)
+        if alone:
+            notes.append(f"Task {task['n']} runs alone: {alone}")
+            waves.append([task])
+            continue
+        floor, why = 0, None
+        for index, wave in enumerate(waves):  # never ahead of a task that runs alone
+            if alone_reason(wave[0], frozen):
+                floor = index + 1
+        slot = None
+        for index in range(floor, len(waves)):
+            wave = waves[index]
+            if len(wave) >= limit:
+                why = why or f"its wave already holds {limit} tasks"
+                continue
+            clash = next((f"overlaps Task {m['n']}" for m in wave if owns_overlap(task["owns"], m["owns"])), None)
+            if clash:
+                why = why or clash
+                continue
+            slot = index
+            break
+        if slot is None:
+            waves.append([])
+            slot = len(waves) - 1
+        waves[slot].append(task)
+        if slot > 0 and why:
+            notes.append(f"Task {task['n']} waits: {why}")
+    return waves
+
+
+def plan_waves(tasks, frozen, layout, limit):
+    """(waves as lists of task numbers, notes on every change from the plan's layout)."""
+    by_n = {task["n"]: task for task in tasks}
+    notes, groups = [], []
+    if layout:
+        listed = set()
+        for line in layout:
+            for index, part in enumerate(line["parts"]):  # a parallel line's first list runs together
+                members = [by_n[n] for n in part if n in by_n and n not in listed]
+                listed.update(member["n"] for member in members)
+                if line["parallel"] and index == 0:
+                    groups.append(members)
+                else:
+                    groups.extend([member] for member in members)
+        groups = [group for group in groups if group]
+        listed = {task["n"] for group in groups for task in group}
+        for task in tasks:
+            if task["n"] not in listed:
+                notes.append(f"Task {task['n']} is not in the plan's layout; it runs alone")
+                position = next((i for i, group in enumerate(groups)
+                                 if min(order(t["n"]) for t in group) > order(task["n"])),
+                                len(groups))
+                groups.insert(position, [task])
+    else:
+        groups = [[task] for task in tasks]
+    waves = []
+    for group in groups:
+        waves.extend(split(group, frozen, limit, notes) if len(group) > 1 else [group])
+    return [[task["n"] for task in wave] for wave in waves], notes
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("plan")
+    parser.add_argument("--max", type=int, default=4, help="tasks per wave (default 4)")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        with open(args.plan, encoding="utf-8") as handle:
+            tasks, frozen, layout = parse(handle.read())
+    except OSError as error:
+        print(f"plan-waves: {error}", file=sys.stderr)
+        return 2
+    if not tasks:
+        print("plan-waves: no `### Task <N>:` heading in the plan", file=sys.stderr)
+        return 2
+    waves, notes = plan_waves(tasks, frozen, layout, max(args.max, 1))
+    if args.json:
+        print(json.dumps({"waves": waves, "notes": notes, "plan_has_layout": bool(layout)}, indent=1))
+    else:
+        for position, wave in enumerate(waves, 1):
+            kind = "parallel" if len(wave) > 1 else "serial"
+            print(f"Wave {position} ({kind}): Task{'s' if len(wave) > 1 else ''} {', '.join(map(str, wave))}")
+        for line in notes:
+            print(f"note: {line}")
+    return 1 if layout and notes else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

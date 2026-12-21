@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Faster builds: scripts for the gate and the waves, caps in code
+
+- The gate is a script: `model-routing/scripts/run-gate.py [--base <ref>] [--run <run folder>] -- "<command>" ...` runs the project's checks without a worker agent, prints pass or fail with each failing command's last 40 lines, and lists the test files the branch changed with the assertions they lost and the skips they gained. The whole-branch review still runs: that list goes into the reviewer's brief, so green tests that were bent to pass get looked at first. The chief's gate and parallel-build's final verification task use it.
+- `parallel-build/scripts/plan-waves PLAN_FILE` reads the plan's own Parallel layout and keeps it, splitting a wave only where tasks' Owns overlap, a task has no backticked Owns or owns a frozen path, a task is missing from the layout, or a wave passes four tasks. Checked against the 90 plans on the author's machine before it was wired in: 56 of 86 layouts kept as designed apart from the four-task cap, no false overlaps. Parallel-build dispatches its waves instead of one task at a time; hand-offs inside a wave and shared test resources stay the controller's check.
+- Codex jobs are watched, not timed out: `run-codex-job.py` stops a job whose event log has not grown for 20 minutes, or 60 while a shell command it started is still running (`stalled`), and one still running after 6 hours (`timed_out`); a stop ends the job's whole process group. Jobs that keep working run on; 12 of 495 past jobs ran over 45 minutes and all completed.
+- `chief-run.py stalled <run id>` lists the run's Claude agents silent for 20 minutes (`check`: ask for a status line) or 30 (`stop`: stop and dispatch again), leaving out agents a newer one replaced and those from an earlier session. In 550k measured silences inside working subagents, 99.9% were under 18 minutes. The chief agent gains TaskStop.
+- During a chief run the spawn hook (`--cap-attempts`) counts each task's implement and fix spawns, Claude and Codex, and turns away the fourth: the chief asks the user, and `chief-run.py attempts <run id> --reset <task>` allows more.
+- The numbers live in `~/.chief/settings.json` (`codex_stall_minutes`, `codex_command_stall_minutes`, `codex_max_hours`, `agent_check_minutes`, `agent_stop_minutes`, `max_attempts`); without it the defaults above apply.
+
 ### Leaner workers and a free usage report
 
 - New agents `maestro:worker`, `maestro:reviewer` and `maestro:scout` with fixed tool lists. A `general-purpose` worker loads every skill, MCP tool and connector the account has; in a headless test the lean worker started at 4.9k tokens against 32.8k, and every later step of a worker re-reads that start.

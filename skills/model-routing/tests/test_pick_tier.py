@@ -166,5 +166,38 @@ class ModelRequiredHookTest(unittest.TestCase):
         self.assertIn("pick-tier.py", output["permissionDecisionReason"])
 
 
+class AttemptCapTest(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.folder = tempfile.TemporaryDirectory()
+        self.run_dir = Path(self.folder.name, "run")
+        self.run_dir.mkdir()
+        (self.run_dir / "run.json").write_text("{}")
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def agent(self, task="3", role="implement"):
+        return {"tool_name": "Agent", "tool_input": {"prompt": f"Run: {self.run_dir}   Task: {task}   Role: {role}\nDo it."}}
+
+    def test_the_fourth_implement_spawn_of_a_task_is_denied(self):
+        reasons = [hook.count_attempt(self.agent(), 3) for _ in range(4)]
+        self.assertEqual(reasons[:3], [None, None, None])
+        self.assertIn("Task 3 has had 3 implement spawns", reasons[3])
+        self.assertIn("--reset 3", reasons[3])
+        self.assertEqual(json.loads((self.run_dir / "attempts.json").read_text()), {"3|implement": 3})
+
+    def test_codex_jobs_count_and_reviews_and_untagged_spawns_do_not(self):
+        codex = {"tool_name": "Bash", "tool_input": {"command": f"python3 run-codex-job.py --model gpt-6-luna <<'B'\nRun: {self.run_dir}   Task: 2   Role: fix\nB"}}
+        hook.count_attempt(codex, 3)
+        for spawn in (self.agent(role="review"), self.agent(task="-"), {"tool_name": "Agent", "tool_input": {"prompt": "no tag"}}):
+            self.assertIsNone(hook.count_attempt(spawn, 1))
+        self.assertEqual(json.loads((self.run_dir / "attempts.json").read_text()), {"2|fix": 1})
+
+    def test_a_tag_naming_no_run_is_ignored(self):
+        spawn = {"tool_name": "Agent", "tool_input": {"prompt": "Run: /nonexistent/run   Task: 1   Role: implement"}}
+        self.assertIsNone(hook.count_attempt(spawn, 0))
+
+
 if __name__ == "__main__":
     unittest.main()

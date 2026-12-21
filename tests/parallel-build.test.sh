@@ -47,6 +47,6 @@ test_our_additions_to_the_upstream_text_stay() {
   assert_contains "$body" "## Verification Budget" "verification budget"
   assert_contains "$body" "## Pausing and resuming" "pause and resume"
   assert_contains "$body" "is the run tag" "run tag for the chief's dashboard"
-  assert_contains "$(cat "$SKILL_DIR/references/preflight.md")" "group the tasks into waves" "wave grouping"
+  assert_contains "$(cat "$SKILL_DIR/references/preflight.md")" "run `scripts/plan-waves PLAN_FILE`" "wave grouping"
   assert_contains "$(cat "$SKILL_DIR/references/final-review.md")" "cite it instead of running the suites again" "evidence reuse"
 }
