@@ -1,16 +1,16 @@
 ---
 name: guided-testing
 description: >
-  Use when a spec or plan depends on how a real external service behaves (payments, email,
-  webhooks, shipping, any API with a sandbox or test mode) and only a person with their own
-  credentials can check it: writes small scripted tests the person runs in their own terminal,
-  which make the calls, show what to look at, ask what only a person can see, wait and resume,
-  and collect every answer into one results file the agent reads to update the spec or plan.
-  Also when the user asks for sandbox tests, manual API checks, "a script I can run myself",
-  "does the sandbox really do this", "check how the service behaves before we build", to test
-  a service's embedded component (an onboarding form, a payment element) in a local page, or to
-  read such a results file. Not for anything an agent or CI can run unattended; that belongs
-  in ordinary automated tests.
+  Use when the user asks for it, and only then: guided testing, sandbox tests or manual API
+  checks a person runs in their own terminal with their own credentials, "a script I can run
+  myself", "does the sandbox really do this", to test a service's
+  embedded component (an onboarding form, a payment element) in a local page, or reading such a
+  results file. Writes small scripted
+  tests that make the calls against a real service's sandbox (payments, email, webhooks,
+  shipping, any API with a test mode), show what to look at, ask what only a person can see,
+  wait and resume, and collect every answer into one results file the agent reads to update the
+  spec or plan. Never start it on your own because a plan touches an external service; offer it
+  in one line at most. Not for anything an agent or CI can run unattended.
 ---
 
 # Guided testing
