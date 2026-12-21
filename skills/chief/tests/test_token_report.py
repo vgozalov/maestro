@@ -242,6 +242,21 @@ class ColdReturnsTest(unittest.TestCase):
         self.assertEqual(cold["causes_55m_8h"]["typed"]["count"], 1)
         self.assertEqual(cold["causes_55m_8h"]["heartbeat"]["count"], 0)
 
+    def test_cold_the_real_interactive_wake_is_a_heartbeat_not_a_background_task(self):
+        t = self.t
+        text = ('<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n<system-reminder>\n'
+                'Stop hook blocking error from command "Stop": ' + report.BEAT_MARKER + ' Reply with exactly . and nothing else; no tools.\n\n</system-reminder>')
+        enqueue = json.dumps({"type": "queue-operation", "operation": "enqueue", "timestamp": stamp(t + timedelta(minutes=69)), "content": text})
+        self.write([
+            request(t, "r1", 60_000, 0), enqueue,
+            user(t + timedelta(minutes=69), text, "task-notification"),
+            request(t + timedelta(minutes=70), "r2", 0, 60_000),
+        ])
+        cold = self.scan()
+        self.assertEqual(cold["causes_55m_8h"]["heartbeat"]["count"], 1)
+        self.assertEqual(cold["causes_55m_8h"]["background task"]["count"], 0)
+        self.assertEqual(cold["beats"]["count"], 1)
+
     def test_cold_cli_prints_the_section(self):
         t = self.t
         self.write([request(t, "r1", 60_000, 0), request(t + timedelta(minutes=70), "r2", 1_000, 90_000)])

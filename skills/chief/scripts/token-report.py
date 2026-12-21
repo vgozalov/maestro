@@ -196,7 +196,7 @@ def wake_marks(entry):
         marks.add("typed")
     elif beat:
         marks.add("heartbeat")
-    if kind in ("task-notification", "peer"):
+    if kind in ("task-notification", "peer") and not beat:  # the beat's own wake is filed as a task-notification
         marks.add("background task")
     if (isinstance(attachment_type, str) and attachment_type.startswith("hook_")) or (
             entry.get("type") == "system" and entry.get("subtype") == "stop_hook_summary"):
