@@ -1516,12 +1516,23 @@ def stalled_agents(agents, now=None, numbers=None):
     """Claude agents of a run still working on their task but silent too long: check them, or stop them."""
     now = time.time() if now is None else now
     numbers = numbers or settings()
+    session_start = max((parse_time(agent.get("started")) or 0 for agent in agents if agent.get("role") == "chief"), default=0)
+    newest = {}
+    for agent in agents:
+        if agent.get("role") != "chief" and agent.get("task") not in (None, "-"):
+            key = (agent["task"], agent.get("role"))
+            newest[key] = max(newest.get(key, 0), parse_time(agent.get("started")) or 0)
     found = []
     for agent in agents:
         if agent.get("provider") != "claude" or agent.get("role") == "chief":
             continue
         if agent.get("status") not in ("running", "stopped") or not agent.get("active"):
             continue  # done, blocked or failed agents have answered; Codex jobs watch themselves
+        if agent["active"] < session_start:
+            continue  # left over from an earlier session of the run; it cannot still be working
+        started = parse_time(agent.get("started")) or 0
+        if agent.get("task") not in (None, "-") and newest.get((agent["task"], agent.get("role")), 0) > started:
+            continue  # a newer agent took over its task
         silent = (now - agent["active"]) / 60
         if silent < numbers["agent_check_minutes"]:
             continue

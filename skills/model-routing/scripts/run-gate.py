@@ -9,7 +9,8 @@ command's exit code and seconds, and the last 40 lines of each failing command. 
 output goes to a log file whose path is printed.
 
 It also lists the test files the branch changed since --base (default: the merge base with
-main or master) with the assertions each one lost and the skips it gained. Green checks do
+main or master) with the assertions each one lost and the skips it gained; when the base
+cannot be found, `changed_tests` is null and `changed_tests_error` says why. Green checks do
 not prove the work is right: that list goes into the reviewer's brief, so the review starts
 where a test may have been bent to pass.
 """
@@ -29,7 +30,7 @@ SKIP = re.compile(r"\.(skip|only)\s*\(|\bx(it|describe|test)\s*\(|@(unittest\.)?
 
 
 def git(repo, *args):
-    done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    done = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, errors="replace")
     return done.stdout if done.returncode == 0 else None
 
 
@@ -65,7 +66,7 @@ def run_commands(repo, commands, log):
     results = []
     for command in commands:
         started = time.monotonic()
-        done = subprocess.run(command, shell=True, cwd=repo, capture_output=True, text=True,
+        done = subprocess.run(command, shell=True, cwd=repo, capture_output=True, text=True, errors="replace",
                               stdin=subprocess.DEVNULL)
         output = (done.stdout or "") + (done.stderr or "")
         log.write(f"$ {command}\n{output}\n[exit {done.returncode}]\n\n")
@@ -91,10 +92,17 @@ def main(argv=None):
     with open(log_path, "w", encoding="utf-8") as log:
         results = run_commands(repo, args.commands, log)
     base = args.base or default_base(repo)
+    base_error = None
+    if not base:
+        base_error = "no base: pass --base, or have a main or master branch"
+    elif not git(repo, "rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"):
+        base_error, base = f"base {base} is not a commit here", None
     summary = {"status": "pass" if all(row["exit"] == 0 for row in results) else "fail",
                "head": (git(repo, "rev-parse", "--short", "HEAD") or "").strip(),
                "commands": results, "log": log_path,
-               "changed_tests": changed_tests(repo, base), "base": base}
+               "changed_tests": changed_tests(repo, base) if base else None, "base": base}
+    if base_error:
+        summary["changed_tests_error"] = base_error
     print(json.dumps(summary, indent=1))
     return 0 if summary["status"] == "pass" else 1
 

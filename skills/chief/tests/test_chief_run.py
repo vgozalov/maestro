@@ -500,6 +500,14 @@ class StalledTest(unittest.TestCase):
                                     now=10_000, numbers=self.NUMBERS)
         self.assertEqual([(row["silent_minutes"], row["action"]) for row in rows], [(45, "stop"), (25, "check")])
 
+    def test_replaced_agents_and_earlier_sessions_are_left_out(self):
+        chief_row = {"provider": "claude", "role": "chief", "started": "1970-01-01T02:00:00+00:00", "status": "running"}
+        old = self.agent(45, started="1970-01-01T02:40:00+00:00")
+        newer = self.agent(25, started="1970-01-01T02:41:00+00:00", agent_id="a2")
+        before_session = self.agent(160, task="4", started="1970-01-01T00:10:00+00:00")
+        rows = chief.stalled_agents([chief_row, old, newer, before_session], now=10_000, numbers=self.NUMBERS)
+        self.assertEqual([(row["agent_id"], row["action"]) for row in rows], [("a2", "check")])
+
     def test_answered_agents_the_chief_and_codex_are_left_out(self):
         rows = chief.stalled_agents([self.agent(60, status="done"), self.agent(60, status="blocked"),
                                      self.agent(60, role="chief"), self.agent(60, provider="chatgpt")],

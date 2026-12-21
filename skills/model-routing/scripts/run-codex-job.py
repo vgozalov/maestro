@@ -5,14 +5,17 @@ The brief is read from stdin. The full event log is kept on disk; its path is pr
 only when the job did not complete.
 
 A job is watched, not timed out: Codex writes an event for every step, so a job whose log has
-not grown for --stall-minutes (default 20) is stopped as `stalled`, and one still running after
+not grown for --stall-minutes (default 20; --command-stall-minutes, default 60, while a shell
+command it started is still running) is stopped as `stalled`, and one still running after
 --max-hours (default 6) is stopped as `timed_out`. A job that keeps working runs on. Defaults
-come from ~/.chief/settings.json (`codex_stall_minutes`, `codex_max_hours`) when it sets them.
+come from ~/.chief/settings.json (`codex_stall_minutes`, `codex_command_stall_minutes`,
+`codex_max_hours`) when it sets them.
 """
 import argparse
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,7 +30,7 @@ USAGE_KEYS = {
     "reasoning_output_tokens": "reasoning",
 }
 USAGE_LIMIT_MARKERS = ["usage limit", "rate limit", "rate_limit"]
-DEFAULTS = {"codex_stall_minutes": 20, "codex_max_hours": 6}
+DEFAULTS = {"codex_stall_minutes": 20, "codex_command_stall_minutes": 60, "codex_max_hours": 6}
 POLL_SECONDS = 15
 
 
@@ -60,6 +63,8 @@ def parse_args(argv=None):
     numbers = settings()
     parser.add_argument("--stall-minutes", type=float, default=numbers["codex_stall_minutes"],
                         help="stop the job when its event log has not grown for this long")
+    parser.add_argument("--command-stall-minutes", type=float, default=numbers["codex_command_stall_minutes"],
+                        help="the same, while a shell command Codex started is still running (a long test suite)")
     parser.add_argument("--max-hours", type=float, default=numbers["codex_max_hours"],
                         help="stop the job when it is still running after this long")
     return parser.parse_args(argv)
@@ -144,8 +149,31 @@ def read_text(path):
         return handle.read().strip()
 
 
-def watch(process, log_path, stall_seconds, max_seconds, poll=POLL_SECONDS):
-    """Wait for the job; stop it when its log stops growing or it runs too long. None, stalled or timed_out."""
+def stop_group(process, sig):
+    try:
+        os.killpg(process.pid, sig)
+    except (ProcessLookupError, PermissionError):
+        try:
+            process.send_signal(sig)
+        except ProcessLookupError:
+            pass
+
+
+def command_running(log_path):
+    """True when the log's last event starts a shell command that has not finished yet."""
+    try:
+        with open(log_path, "rb") as log:
+            log.seek(max(os.path.getsize(log_path) - 65536, 0))
+            lines = log.read().decode("utf-8", "replace").strip().splitlines()
+        event = json.loads(lines[-1]) if lines else {}
+    except (OSError, ValueError):
+        return False
+    return event.get("type") == "item.started" and (event.get("item") or {}).get("type") == "command_execution"
+
+
+def watch(process, log_path, stall_seconds, max_seconds, poll=POLL_SECONDS, command_stall_seconds=None):
+    """Wait for the job; stop it when its log stops growing or it runs too long. None, stalled or timed_out.
+    While a shell command runs, Codex writes nothing, so silence then gets command_stall_seconds."""
     started = last_change = time.monotonic()
     size = -1
     while process.poll() is None:
@@ -157,14 +185,17 @@ def watch(process, log_path, stall_seconds, max_seconds, poll=POLL_SECONDS):
             current = size
         if current != size:
             size, last_change = current, now
-        reason = ("stalled" if now - last_change >= stall_seconds
+        limit = stall_seconds
+        if command_stall_seconds and now - last_change >= stall_seconds and command_running(log_path):
+            limit = command_stall_seconds
+        reason = ("stalled" if now - last_change >= limit
                   else "timed_out" if now - started >= max_seconds else None)
         if reason:
-            process.terminate()
+            stop_group(process, signal.SIGTERM)
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                process.kill()
+                stop_group(process, signal.SIGKILL)
                 process.wait()
             return reason
     return None
@@ -213,13 +244,15 @@ def main():
             stderr=errors,
             text=True,
             cwd=args.cd,
+            start_new_session=True,  # its own process group, so a stop also ends the commands it started
         )
         try:
             process.stdin.write(brief)
             process.stdin.close()
         except BrokenPipeError:
             pass
-        stopped = watch(process, log_path, args.stall_minutes * 60, args.max_hours * 3600)
+        stopped = watch(process, log_path, args.stall_minutes * 60, args.max_hours * 3600,
+                        command_stall_seconds=args.command_stall_minutes * 60)
 
     thread_id, usage, steps, largest_item_chars, error = summarise_events(log_path)
     if stopped == "stalled":

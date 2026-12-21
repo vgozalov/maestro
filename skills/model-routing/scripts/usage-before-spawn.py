@@ -29,6 +29,7 @@ that git-check.py --start-run creates), so ordinary sessions never wait on a usa
 plugin also passes --require-lean-agents, since it ships those agents, and --require-model; a
 project install passes neither.
 """
+import fcntl
 import importlib.util
 import json
 import os
@@ -157,22 +158,25 @@ def count_attempt(hook_input, limit):
     if task in ("-", "<id>") or role not in COUNTED_ROLES or not os.path.isfile(os.path.join(run_dir, "run.json")):
         return None
     path = os.path.join(run_dir, "attempts.json")
-    try:
-        with open(path, encoding="utf-8") as handle:
-            counts = json.load(handle)
-    except (OSError, ValueError):
-        counts = {}
-    key = f"{task}|{role}"
-    done = counts.get(key, 0) if isinstance(counts.get(key), int) else 0
-    if done >= limit:
-        return (f"Task {task} has had {done} {role} spawns in this run, the limit. Stop and ask the user how to go on: "
-                f"what failed, what you would try next. If they agree to another attempt, run "
-                f"`chief-run.py attempts <run id> --reset {task}` and spawn again.")
-    counts[key] = done + 1
-    temporary = f"{path}.{os.getpid()}.tmp"
-    with open(temporary, "w", encoding="utf-8") as handle:
-        json.dump(counts, handle, indent=1)
-    os.replace(temporary, path)
+    with open(path + ".lock", "a", encoding="utf-8") as lock:  # a wave's spawn hooks run at once
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                counts = json.load(handle)
+        except (OSError, ValueError):
+            counts = {}
+        counts = counts if isinstance(counts, dict) else {}
+        key = f"{task}|{role}"
+        done = counts.get(key, 0) if isinstance(counts.get(key), int) else 0
+        if done >= limit:
+            return (f"Task {task} has had {done} {role} spawns in this run, the limit. Stop and ask the user how to go on: "
+                    f"what failed, what you would try next. If they agree to another attempt, run "
+                    f"`chief-run.py attempts <run id> --reset {task}` and spawn again.")
+        counts[key] = done + 1
+        temporary = f"{path}.{os.getpid()}.tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(counts, handle, indent=1)
+        os.replace(temporary, path)
     return None
 
 

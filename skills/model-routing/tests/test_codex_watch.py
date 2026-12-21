@@ -39,6 +39,17 @@ class WatchTest(unittest.TestCase):
                                     stall=5, ceiling=0.4)
         self.assertEqual(stopped, "timed_out")
 
+    def test_a_running_shell_command_gets_the_longer_limit(self):
+        started = json.dumps({"type": "item.started", "item": {"type": "command_execution", "command": "npm test"}})
+        code = f"import time; print({started!r}, flush=True); time.sleep(1.2)"
+        with tempfile.TemporaryDirectory() as folder:
+            log_path = os.path.join(folder, "events.jsonl")
+            with open(log_path, "w") as log:
+                process = subprocess.Popen([sys.executable, "-c", code], stdout=log)
+                stopped = job.watch(process, log_path, 0.3, 60, poll=0.05, command_stall_seconds=5)
+            self.assertTrue(job.command_running(log_path))
+        self.assertIsNone(stopped)
+
     def test_a_stopped_status_wins_over_the_exit_code(self):
         self.assertEqual(job.classify(-15, None, "stalled"), "stalled")
         self.assertEqual(job.classify(0, None), "completed")
@@ -49,7 +60,8 @@ class SettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             os.environ["CHIEF_HOME"] = home
             try:
-                self.assertEqual(job.settings(), {"codex_stall_minutes": 20, "codex_max_hours": 6})
+                self.assertEqual(job.settings(), {"codex_stall_minutes": 20, "codex_command_stall_minutes": 60,
+                                                  "codex_max_hours": 6})
             finally:
                 del os.environ["CHIEF_HOME"]
 
@@ -58,7 +70,8 @@ class SettingsTest(unittest.TestCase):
             Path(home, "settings.json").write_text(json.dumps({"codex_stall_minutes": 30, "codex_max_hours": "x"}))
             os.environ["CHIEF_HOME"] = home
             try:
-                self.assertEqual(job.settings(), {"codex_stall_minutes": 30, "codex_max_hours": 6})
+                self.assertEqual(job.settings(), {"codex_stall_minutes": 30, "codex_command_stall_minutes": 60,
+                                                  "codex_max_hours": 6})
                 args = job.parse_args(["--model", "gpt-6-luna"])
                 self.assertEqual((args.stall_minutes, args.max_hours), (30, 6))
             finally:

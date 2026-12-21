@@ -259,7 +259,7 @@ Template: [implementer-prompt.md](implementer-prompt.md)
 
 ### Parallel waves
 
-Tasks run iTasks run in parallel in the same worktree when they touch different files.
+Tasks run in parallel in the same worktree when they touch different files.
 The plan's Parallel layout is the design. Before Task 1, run
 `scripts/plan-waves PLAN_FILE` (by its absolute path): it keeps that layout
 and splits a wave only where its tasks' **Owns** lines overlap, a task has no
@@ -273,7 +273,7 @@ export, schema column, route, fixture or migration number), and the tasks'
 tests share no database, port or build output a sibling's run would
 disturb. A task that fails either moves to the next wave; ledger why.
 
-it hooks.** If the repo has a Stop hook that commits with `git add -A` (check `.claude/settings.json`, `.claude/settings.local.json` and the user settings), do not end your turn while a wave is running: wait for the wave inside the turn. A checkpoint commit made mid-wave mixes tasks' half-finished files, and `ownership-check` rejects it. `git-check.py --start-run` (model-routing) marks the run, and a hook whose first line tests `$(git rev-parse --git-path chief-run)` skips it.
+**Auto-commit hooks.** If the repo has a Stop hook that commits with `git add -A` (check `.claude/settings.json`, `.claude/settings.local.json` and the user settings), do not end your turn while a wave is running: wait for the wave inside the turn. A checkpoint commit made mid-wave mixes tasks' half-finished files, and `ownership-check` rejects it. `git-check.py --start-run` (model-routing) marks the run, and a hook whose first line tests `$(git rev-parse --git-path chief-run)` skips it.
 
 Dispatching a wave:
 

@@ -120,7 +120,7 @@ def alone_reason(task, frozen):
         return "no backticked path on an Owns line"
     if frozen and owns_overlap(task["owns"], frozen):
         return "owns a frozen path"
-    if "verification" in task["title"].lower():
+    if re.match(r"final verification\b", task["title"], re.IGNORECASE):
         return "final verification"
     return None
 
