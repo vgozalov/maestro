@@ -473,21 +473,27 @@ def _beat_marker(hook):
 
 
 def _leave_marker(hook, when):
-    """Write the beat marker (the beat time in it). Best effort and silent: stderr is the wake text."""
+    """Write the beat time and owner. Best effort and silent: stderr is the wake text."""
     try:
         path = _beat_marker(hook)
         if path:
-            with open(path, "w", encoding="utf-8") as out:
-                out.write(f"{when}\n")
+            with _Lock(path):
+                with open(path, "w", encoding="utf-8") as out:
+                    json.dump({"session_id": hook["session_id"], "beat_fired_at": when}, out)
     except Exception:
         pass
 
 
 def _drop_marker(hook):
+    """Remove only this session's marker, best effort and silent, serialized with writers."""
     try:
         path = _beat_marker(hook)
         if path:
-            os.remove(path)
+            with _Lock(path):
+                with open(path, encoding="utf-8") as marker:
+                    owner = json.load(marker).get("session_id")
+                if owner == hook.get("session_id"):
+                    os.remove(path)
     except Exception:
         pass
 
@@ -535,7 +541,7 @@ def _arm(hook):
     newest = request["ts"] if request else time.time()
     on_beat_turn = fired is not None and beat_turn(entries, fired, hook.get("last_assistant_message") or "")
     since = old["since"] if on_beat_turn and isinstance(old.get("since"), (int, float)) else newest
-    if fired is not None and not on_beat_turn:
+    if not on_beat_turn:
         _drop_marker(hook)  # the beat turn is over; a stale marker would make auto-save hooks skip a real turn
     beats = old.get("beats") if isinstance(old.get("beats"), int) else 0
     if fired is None or _person_follows(_after(entries, fired)):

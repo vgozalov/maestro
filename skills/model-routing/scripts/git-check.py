@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report the git state a orchestrator run must not get wrong, as one line of JSON. Read-only,
+r"""Report the git state a orchestrator run must not get wrong, as one line of JSON. Read-only,
 except --start-run and --end-run, which create or remove the run marker inside the git dir.
 
 Checks: branch and upstream; Stop hooks that auto-commit (project, local and user settings),
@@ -14,6 +14,9 @@ An auto-save Stop hook skips orchestrator runs when its first line is:
 It skips a cache-heartbeat beat turn (the heartbeat leaves a short-lived marker before each beat) with
 one more first line:
   m="$(git rev-parse --git-path heartbeat-beat)"; [ -n "$(find "$m" -mmin -2 2>/dev/null)" ] && exit 0
+In a JSON settings "command" value, prefix the existing command with this escaped form
+(replace your-existing-command):
+  "command": "m=\"$(git rev-parse --git-path heartbeat-beat)\"; [ -n \"$(find \"$m\" -mmin -2 2>/dev/null)\" ] && exit 0 ; your-existing-command"
 """
 import argparse
 import json

@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -414,6 +415,30 @@ class ParentTest(unittest.TestCase):
         self.assertIn("python", chain[0][1].lower())
 
 
+class MarkerDocumentationTest(unittest.TestCase):
+    def test_documented_json_command_skips_only_a_fresh_marker(self):
+        for relative in ("README.md", "skills/model-routing/scripts/git-check.py"):
+            with self.subTest(document=relative):
+                text = (ROOT / relative).read_text()
+                example = re.search(r'"command": ("(?:\\.|[^"\\])*")', text)
+                self.assertIsNotNone(example, "missing JSON command example")
+                settings = json.loads('{"hooks":{"Stop":[{"hooks":[{"type":"command","command": '
+                                      + example[1] + '}]}]}}')
+                command = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
+                prefix, separator, _ = command.rpartition(" ; ")
+                self.assertTrue(separator, "prefix must be separated from the existing command")
+                with tempfile.TemporaryDirectory() as repo:
+                    subprocess.run(["git", "init", "-q", repo], check=True)
+                    marker = Path(repo) / ".git" / "heartbeat-beat"
+                    for age, expected in ((None, "saved"), (0, ""), (180, "saved")):
+                        if age is not None:
+                            marker.write_text("beat")
+                            os.utime(marker, (time.time() - age, time.time() - age))
+                        done = subprocess.run(["sh", "-c", prefix + " ; printf saved"], cwd=repo,
+                                              capture_output=True, text=True, check=True)
+                        self.assertEqual((done.stdout, done.stderr), (expected, ""))
+
+
 class TimerTest(unittest.TestCase):
     """Runs the script as Claude Code's hooks do. A unit is 0.05 s unless a test needs more room."""
 
@@ -573,7 +598,8 @@ class TimerTest(unittest.TestCase):
         code, err = self.run_script(self.hook(self.idle_transcript(49.5, 0.05), cwd=sub))
         self.assertEqual((code, err), (2, hb.BEAT_LINE + "\n"))
         marker = self.beat_marker(repo)
-        self.assertEqual(float(Path(marker).read_text()), self.state()["beat_fired_at"])
+        self.assertEqual(json.loads(Path(marker).read_text()),
+                         {"session_id": "s1", "beat_fired_at": self.state()["beat_fired_at"]})
 
     def test_a_beat_outside_a_git_repo_leaves_no_marker(self):
         code, err = self.run_script(self.hook(self.idle_transcript(49.5, 0.05)))
@@ -615,11 +641,22 @@ class TimerTest(unittest.TestCase):
         fired = now - 45 * unit
         repo = self.repo()
         marker = self.beat_marker(repo)
-        Path(marker).write_text(str(fired))
+        Path(marker).write_text(json.dumps({"session_id": "s1", "beat_fired_at": fired}))
         transcript = self.beat_turn_transcript(unit, now, fired, [self.typed(fired + 0.8 * unit, "human")])
         self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=1, off="expired")  # off: this arm does not beat again
         self.assertEqual(self.run_script(self.hook(transcript, last="ok", cwd=repo), unit), (0, ""))
         self.assertFalse(os.path.exists(marker))
+
+    def test_a_real_turn_keeps_another_sessions_marker(self):
+        repo = self.repo()
+        self.put_state(beat_fired_at=time.time() - 5, off="expired")
+        self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, 0.05),
+                                                 session="s2", cwd=repo))[0], 2)
+        marker = Path(self.beat_marker(repo))
+        other_marker = marker.read_text()
+        self.assertEqual(self.run_script(self.hook(self.idle_transcript(1, 0.05), cwd=repo)), (0, ""))
+        self.assertTrue(marker.exists())
+        self.assertEqual(marker.read_text(), other_marker)
 
     def test_the_marker_stays_through_the_beat_turns_own_arm(self):
         unit = 0.05
@@ -627,10 +664,32 @@ class TimerTest(unittest.TestCase):
         fired = now - 45 * unit
         repo = self.repo()
         marker = self.beat_marker(repo)
-        Path(marker).write_text(str(fired))
+        Path(marker).write_text(json.dumps({"session_id": "s1", "beat_fired_at": fired}))
         self.put_state(since=now - 479 * unit, beat_fired_at=fired, beats=1)
         self.run_script(self.hook(self.beat_turn_transcript(unit, now, fired), last="ok", cwd=repo), unit)
         self.assertTrue(os.path.exists(marker))
+
+    def test_a_real_turn_removes_marker_after_the_beat_turn_replaced_state(self):
+        unit = 0.05
+        repo = self.repo()
+        self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, unit), cwd=repo))[0], 2)
+        fired = self.state()["beat_fired_at"]
+        now = time.time()
+        beat_transcript = self.beat_turn_transcript(unit, now, fired)
+        beat_arm = self.start(self.hook(beat_transcript, last=".", cwd=repo), unit)
+        self.wait_for(lambda: "beat_fired_at" not in self.state())
+        marker = Path(self.beat_marker(repo))
+        self.assertTrue(marker.exists())
+        beat_arm.terminate()
+        self.finish(beat_arm)
+        entries = hb.read_entries(beat_transcript)
+        entries += [self.typed(time.time(), "human"), warm(time.time() + 0.001, mid="real")]
+        real_transcript = self.transcript(entries)
+        real_arm = self.start(self.hook(real_transcript, cwd=repo), unit)
+        self.wait_for(lambda: self.state().get("transcript") == real_transcript)
+        self.assertFalse(marker.exists())
+        real_arm.terminate()
+        self.finish(real_arm)
 
     def test_a_beat_after_an_audited_beat_logs_the_previous_usage(self):
         unit = 0.05
