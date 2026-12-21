@@ -76,30 +76,17 @@ A reviewer is fresh, never the author, never tier 1, and never below the author'
 4. Is the blast radius wide: several files, shared state, behaviour others depend on?
 5. Would a wrong answer stay invisible until a user hits it?
 
-No flags: tier 1. One or two local flags: tier 2. A flag that is really an unsettled design decision goes back to planning, not to a bigger builder. Small is not easy: a three-line permission change can need more judgement than a hundred lines of repetitive UI.
+Pass the count to `pick-tier.py` as `--flags`. A flag that is really an unsettled design decision goes back to planning, not to a bigger builder. Small is not easy: a three-line permission change can need more judgement than a hundred lines of repetitive UI.
 
 ## Routing by role
 
-"Top" means the highest tier you are permitted, capped at 3.
+Name the job's role and count its flags; the table is a script:
 
-| Role                                                                                                                                 | Tier                                                                                        |
-| ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
-| Narrow research, git state, running commands, reading logs, environment diagnosis                                                    | 1                                                                                           |
-| Web research                                                                                                                         | 2                                                                                           |
-| Broad research, root cause, design options (the user decides)                                                                        | top                                                                                         |
-| Plan writer, design already settled by the user                                                                                      | 2                                                                                           |
-| Plan writer, the plan must decide the design                                                                                         | top                                                                                         |
-| Plan reviewer, routine plan                                                                                                          | 2, one agent with both lenses                                                               |
-| Plan reviewer, substantial plan                                                                                                      | top, one agent; on a Sonnet ceiling, two tier-2 agents with one lens each, one per provider |
-| Implementer, all five questions clean                                                                                                | 1                                                                                           |
-| Implementer, local decisions remain                                                                                                  | 2                                                                                           |
-| Implementer, flags a tighter spec cannot remove                                                                                      | top, reviewed at top                                                                        |
-| Per-task review, only for risky tasks (two or more flags, event handling, shared state); otherwise the whole-branch review covers it | implementer's tier, minimum 2                                                               |
-| Whole-branch review                                                                                                                  | top                                                                                         |
-| Bug fixer (behaviour, framework, layout, async)                                                                                      | 2                                                                                           |
-| Mechanical fixer (exact edit written out)                                                                                            | 1                                                                                           |
-| Failing test or build                                                                                                                | 2; top if a design flaw                                                                     |
-| Triage of conflicting findings                                                                                                       | top                                                                                         |
+```bash
+python3 <skill folder>/scripts/pick-tier.py --role <role> --ceiling <your model> [--flags N] [--spec-cannot-tighten] [--substantial] [--design-flaw] [--author-tier N]
+```
+
+Roles: `narrow-research`, `web-research`, `broad-research`, `plan-settled`, `plan-design`, `plan-review`, `implement`, `task-review` (only for risky tasks: two or more flags, event handling, shared state; otherwise the whole-branch review covers it), `branch-review`, `fix-check`, `bug-fix`, `mechanical-fix`, `failing-check`, `triage`, `git`. It prints the tier, the Claude and ChatGPT model, the effort, the `skills` files the brief tells the worker to read and follow (workers have no Skill tool), and the `agent` to spawn on Claude (`maestro:worker`, `maestro:reviewer` or `maestro:scout`; never `general-purpose`, which loads every skill and connector into the worker). When it says `needs_higher_tier`, tell the user instead of running it.
 
 A plan is substantial when it decides the design, has more than five tasks, touches auth, permissions, persisted data or shared state, or its tasks carry two or more flags. Otherwise routine.
 
@@ -115,6 +102,6 @@ A plan is substantial when it decides the design, has more than five tasks, touc
 
 ## Token budget
 
-Every worker step re-sends its whole context, so cost grows with steps × context. The four habits that cost most in the first real run: long test output carried forward, whole large files read, fixes resumed on long threads, and per-task reviews duplicating the whole-branch review. The brief templates prevent the first two; the rules above prevent the last two. Use `medium` effort for routine reviews and builds, `high` only for plan review and the whole-branch review. Start a fresh orchestrator session per feature: the plan file and git carry the state.
+Every worker step re-sends its whole context, so cost grows with steps × context. The four habits that cost most in the first real run: long test output carried forward, whole large files read, fixes resumed on long threads, and per-task reviews duplicating the whole-branch review. The brief templates prevent the first two; the rules above prevent the last two. `pick-tier.py` gives each role its effort. Start a fresh orchestrator session per feature: the plan file and git carry the state.
 
 Before writing a brief: `cat <skill folder>/references/write-briefs.md`. Before the final report: `cat <skill folder>/references/report-costs.md`. API-equivalent prices for both providers live in `<skill folder>/prices.json`; the `chief` skill's run summary and dashboard read them.

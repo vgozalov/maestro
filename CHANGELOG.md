@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Leaner workers and a free usage report
+
+- New agents `maestro:worker`, `maestro:reviewer` and `maestro:scout` with fixed tool lists. A `general-purpose` worker loads every skill, MCP tool and connector the account has; in a headless test the lean worker started at 4.9k tokens against 32.8k, and every later step of a worker re-reads that start.
+- During a chief run the spawn hook (`usage-before-spawn.py --require-lean-agents`) turns away a `general-purpose` or untyped Agent spawn and names the lean agent to use. The parallel-build, parallel-briefs and requesting-code-review templates dispatch the lean agents.
+- During a chief run the same hook (`--require-model`) turns away an Agent spawn that names no model, which would silently inherit the session's most expensive one; forks are exempt. The code-reviewer template now carries a `model:` line.
+- The routing table is a script: `model-routing/scripts/pick-tier.py --role <role> --ceiling <model>` prints the tier, both providers' models, the effort and the agent type. The model-routing skill drops the table (15.6k to 12.2k characters) and parallel-build its duplicate model-selection rules.
+- Workers have no Skill tool, so skills reach them as files: `pick-tier.py` prints each role's skill paths (parallel-plans for plan writers, test-driven-development for implementers unless `--tests-waived`, systematic-debugging for bug and failing-check fixers), and every brief carries them in a "Read and follow these files before starting" line.
+- `chief/scripts/token-report.py [--days 7] [--compare 35]` reports this machine's Claude Code usage from its transcripts without a model turn: API-equivalent cost by model, main sessions against subagents, start-up context per agent type, and prompts over 200k tokens.
+
 ## 1.2.2 (2026-11-18)
 
 ### Chief: resumed runs and steadier gauges

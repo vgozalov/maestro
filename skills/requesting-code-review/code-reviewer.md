@@ -5,8 +5,9 @@ Use this template when dispatching a code reviewer subagent.
 **Purpose:** Review completed work against requirements and code quality standards before it cascades into more work.
 
 ```
-Subagent (general-purpose):
+Subagent (maestro:reviewer; general-purpose where maestro's agents are not installed):
   description: "Review code changes"
+  model: [MODEL from model-routing's pick-tier.py, e.g. --role branch-review]
   prompt: |
     You are a Senior Code Reviewer with expertise in software architecture,
     design patterns, and best practices. Your job is to review completed work

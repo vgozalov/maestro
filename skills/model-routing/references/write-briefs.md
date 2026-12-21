@@ -23,12 +23,15 @@ Run: <run folder>   Task: <task id or ->   Role: <role>
 Repo: <absolute path>   Branch: <branch>   (uncommitted working tree)
 Other agents are editing other files at the same time. Touch only the files under "Your files".
 Read first: <plan/spec path, sections>. <Ignore / Follow> its test steps.
+Read and follow these files before starting: <the `skills` paths pick-tier.py printed for this role; delete the line when it printed none>.
 Do NOT run: <npm run build, npm run lint, eslint, the full test suite, git add, git commit, git push>.
 Skip-worktree files you may touch: <from git-check.py; delete the line when none>. Git does not record their changes, so list every change you make to them in your report.
 Edit files with your edit tool. Never `sed -i` (on macOS `sed -i -E` leaves a `<file>-E` backup beside the file).
 Tests: `npx vitest run <file> --reporter=dot 2>&1 | tail -40`. Read large files by line range.
 Report in under <N> words, naming any files you created outside "Your files", temporary and backup files included.
 ```
+
+Workers have no Skill tool: a skill reaches them only as a file path in the brief, so copy every path from `pick-tier.py`'s `skills` into the "Read and follow" line.
 
 The first line is the run tag `chief-run.py start` printed; keep it first and exact, for Codex too (`run-codex-job.py` reads it to record the job in the run). It is how the dashboard and the cost report find every agent. Outside a orchestrator run, drop it.
 
@@ -45,7 +48,7 @@ Return a direct answer, then up to <5> file:line references. Say "not found" pla
 ## Plan writer
 
 ```
-Use the parallel-plans skill. Goal: <one sentence>. User decisions, verbatim: <list>. Research: <summaries or paths>.
+Read and follow before starting: <the parallel-plans path pick-tier.py printed>. Goal: <one sentence>. User decisions, verbatim: <list>. Research: <summaries or paths>.
 Save to <the repo's plans folder>/<date>-<name>.md, following the repo's rule on whether plans are committed.
 Each task states files, exact signatures, interfaces consumed and produced, the user's exact values, one example to copy, and its verification command.
 Return the path and a five-line summary.
