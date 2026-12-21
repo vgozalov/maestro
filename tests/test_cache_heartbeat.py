@@ -616,6 +616,39 @@ class TimerTest(unittest.TestCase):
         found = [name for _, _, names in os.walk(self.tmp.name) for name in names if "heartbeat-beat" in name]
         self.assertEqual(found, [])
 
+    def test_a_beat_removes_only_foreign_markers_older_than_one_hour(self):
+        unit = 0.05
+        repo = self.repo()
+        old = Path(self.beat_marker(repo, "old"))
+        recent = Path(self.beat_marker(repo, "recent"))
+        unrelated = old.with_name("other-marker")
+        now = time.time()
+        for marker, age in ((old, 120 * unit), (recent, unit), (unrelated, 120 * unit)):
+            marker.write_text("keep unless expired heartbeat marker")
+            os.utime(marker, (now - age, now - age))
+        self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, unit), cwd=repo), unit),
+                         (2, hb.BEAT_LINE + "\n"))
+        self.assertFalse(old.exists())
+        self.assertTrue(recent.exists())
+        self.assertTrue(unrelated.exists())
+        self.assertTrue(Path(self.beat_marker(repo)).is_file())
+
+    def test_a_marker_sweep_error_still_sends_the_beat(self):
+        unit = 0.05
+        repo = self.repo()
+        blocker = Path(self.beat_marker(repo, "blocked"))
+        blocker.mkdir()  # unlinking a directory fails, even when running as root
+        old = Path(self.beat_marker(repo, "old"))
+        old.write_text("expired")
+        when = time.time() - 120 * unit
+        for marker in (blocker, old):
+            os.utime(marker, (when, when))
+        self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, unit), cwd=repo), unit),
+                         (2, hb.BEAT_LINE + "\n"))
+        self.assertFalse(old.exists())
+        self.assertTrue(blocker.is_dir())
+        self.assertTrue(Path(self.beat_marker(repo)).is_file())
+
     def test_the_marker_is_left_without_a_cwd_in_the_hook_input_too(self):
         repo = self.repo()
         hook = self.hook(self.idle_transcript(49.5, 0.05))

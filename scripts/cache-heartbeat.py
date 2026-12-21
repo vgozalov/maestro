@@ -476,13 +476,22 @@ def _beat_marker(hook):
     return os.path.join(cwd, path) if done.returncode == 0 and inside == "true" and path else None
 
 
-def _leave_marker(hook, when):
+def _leave_marker(hook, when, unit):
     """Write the beat time and owner. Best effort and silent: stderr is the wake text."""
     try:
         path = _beat_marker(hook)
         if path:
             with open(path, "w", encoding="utf-8") as out:
                 json.dump({"session_id": hook["session_id"], "beat_fired_at": when}, out)
+            directory = os.path.dirname(path)
+            for name in os.listdir(directory):
+                if name.startswith("heartbeat-beat-") and name != os.path.basename(path):
+                    try:
+                        other = os.path.join(directory, name)
+                        if os.lstat(other).st_mtime < when - 60 * unit:
+                            os.unlink(other)
+                    except Exception:
+                        pass
     except Exception:
         pass
 
@@ -562,7 +571,7 @@ def _arm(hook):
                 if _ended_since(path, start):
                     return 0
                 write_state(path, state)
-                _leave_marker(hook, time.time())
+                _leave_marker(hook, time.time(), unit)
                 print(OFF_LINE.format(write=round(written / 1000), read=round(read / 1000)), file=sys.stderr)
                 _log(session_id, f"expired write={written} read={read} {where}")
                 return 2
@@ -591,7 +600,7 @@ def _arm(hook):
             current["beat_fired_at"] = time.time()
             current["beats"] = beats + 1
             write_state(path, current)
-            _leave_marker(hook, current["beat_fired_at"])
+            _leave_marker(hook, current["beat_fired_at"], unit)
             prev = previous or {}
             print(BEAT_LINE, file=sys.stderr)
             _log(session_id, "beat prev_write={} prev_read={} {}".format(
