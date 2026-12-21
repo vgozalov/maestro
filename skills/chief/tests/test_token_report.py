@@ -216,6 +216,32 @@ class ColdReturnsTest(unittest.TestCase):
         self.assertEqual(cold["causes_55m_8h"]["typed"]["count"], 0)
         self.assertEqual(cold["beats"]["count"], 1)
 
+    def test_cold_wrapped_beat_line_is_still_a_heartbeat(self):
+        t = self.t
+        wrapped = json.dumps({"type": "attachment", "timestamp": stamp(t + timedelta(minutes=69)), "isSidechain": False,
+                              "attachment": {"type": "queued_command",
+                                             "prompt": "<system-reminder>Stop hook feedback: " + report.BEAT_MARKER + " Reply with exactly .</system-reminder>"}})
+        self.write([
+            request(t, "r1", 60_000, 0), wrapped, request(t + timedelta(minutes=70), "r2", 0, 60_000),
+            user(t + timedelta(minutes=139), "Stop hook feedback: " + report.BEAT_MARKER + " Reply with exactly .", None),
+            request(t + timedelta(minutes=140), "r3", 0, 60_000),
+        ])
+        cold = self.scan()
+        self.assertEqual(cold["causes_55m_8h"]["heartbeat"]["count"], 2)
+        self.assertEqual(cold["causes_55m_8h"]["typed"]["count"], 0)
+        self.assertEqual(cold["beats"]["count"], 2)
+
+    def test_cold_a_typed_message_that_quotes_the_beat_line_stays_typed(self):
+        t = self.t
+        self.write([
+            request(t, "r1", 60_000, 0),
+            user(t + timedelta(minutes=69), "what is this: " + report.BEAT_MARKER, "human"),
+            request(t + timedelta(minutes=70), "r2", 0, 60_000),
+        ])
+        cold = self.scan()
+        self.assertEqual(cold["causes_55m_8h"]["typed"]["count"], 1)
+        self.assertEqual(cold["causes_55m_8h"]["heartbeat"]["count"], 0)
+
     def test_cold_cli_prints_the_section(self):
         t = self.t
         self.write([request(t, "r1", 60_000, 0), request(t + timedelta(minutes=70), "r2", 1_000, 90_000)])

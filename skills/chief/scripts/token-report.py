@@ -191,7 +191,7 @@ def wake_marks(entry):
     attachment = entry.get("attachment")
     attachment_type = attachment.get("type") if isinstance(attachment, dict) else None
     marks = set()
-    beat = any(text.lstrip().startswith(BEAT_MARKER) for text in entry_texts(entry))
+    beat = any(BEAT_MARKER in text for text in entry_texts(entry))  # anywhere: the hook's stderr may arrive wrapped
     if kind == "human" or (attachment_type == "queued_command" and not beat):
         marks.add("typed")
     elif beat:

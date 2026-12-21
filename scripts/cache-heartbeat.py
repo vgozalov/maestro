@@ -175,6 +175,29 @@ def tool_running(entries):
     return any(tool not in answered for tool in wanted)
 
 
+def _sent_with_next_request(entry):
+    """A main-chain line that goes out with the model's next request: a typed prompt, a tool result or
+    a queued command. Local-command output (/context and the like) is shown but never sent."""
+    if entry.get("type") == "user":
+        content = (entry.get("message") or {}).get("content") if isinstance(entry.get("message"), dict) else None
+        local = isinstance(content, str) and content.lstrip().startswith("<local-command-")
+        return not (entry.get("isMeta") is True and local)
+    attachment = entry.get("attachment")
+    return entry.get("type") == "attachment" and isinstance(attachment, dict) and attachment.get("type") == "queued_command"
+
+
+def pending_since(entries):
+    """When the newest line written after the last assistant line was written, else None: the model's
+    next request starts at that line, so the cache's clock restarts there although no response line is
+    in the transcript yet."""
+    for entry in reversed(entries):
+        if entry.get("type") == "assistant":
+            return None
+        if _sent_with_next_request(entry):
+            return _line_time(entry)
+    return None
+
+
 def audit(entries, beat_fired_at):
     """Did the beat find the cache warm? Looks at the first request that started after the beat.
 
@@ -201,7 +224,8 @@ def decide(entries, now, numbers, unit, state):
 
     The order of the checks is the rule: the switch and the session's own off flag first, then the
     run-time limit, then whether the chat is worth keeping warm, then the cache's age, then whether
-    a tool is mid-run, and only then the idle time itself."""
+    a tool is mid-run, and only then the idle time itself. The idle time counts from the newest request's
+    start, or from a prompt, tool result or queued command written after it (the turn is under way)."""
     if not numbers.get("heartbeat") or state.get("off"):
         return "off"
     if state.get("since") and now - state["since"] >= numbers["heartbeat_max_hours"] * 60 * unit:
@@ -210,7 +234,8 @@ def decide(entries, now, numbers, unit, state):
     if (request is None or context_tokens(request["usage"]) <= numbers["heartbeat_min_context_tokens"]
             or not uses_1h_cache(entries)):
         return "unarmed"
-    idle = (now - request["ts"]) / unit
+    since = pending_since(entries)
+    idle = (now - max(request["ts"], since or 0)) / unit
     if idle >= STAND_DOWN_UNITS:
         return "stand_down"
     if tool_running(entries):
@@ -329,7 +354,7 @@ WAKE_KINDS = ("human", "task-notification")
 
 def _has_beat_line(value):
     if isinstance(value, str):
-        return value.startswith(BEAT_LINE)
+        return BEAT_LINE in value  # anywhere: the hook's stderr may arrive wrapped
     if isinstance(value, dict):
         return any(_has_beat_line(item) for item in value.values())
     if isinstance(value, list):
@@ -347,24 +372,45 @@ def _person_follows(entries):
                and entry["origin"].get("kind") in WAKE_KINDS for entry in entries)
 
 
+def _is_typed(entry):
+    return entry.get("type") == "user" and isinstance(entry.get("origin"), dict) and entry["origin"].get("kind") == "human"
+
+
+def _person_before_beat(entries, beat_fired_at):
+    """True when a typed message or a finished task comes after the beat but before its wake line (or,
+    with no wake line, before the first response): the beat never arrived, the next request is theirs."""
+    for entry in _after(entries, beat_fired_at):
+        if not _is_typed(entry) and _has_beat_line(entry):
+            return False
+        if _person_follows([entry]):
+            return True
+        if is_request(entry):
+            return False
+    return False
+
+
 def beat_turn(entries, beat_fired_at, last_message):
     """Was the turn that just ended the beat's own? True when the beat's wake line is in the
     transcript after the beat and nobody typed or finished a task since; only when the transcript
     shows no wake line at all does a bare "." as the last reply stand for it."""
     after = _after(entries, beat_fired_at)
     for index, entry in enumerate(after):
-        if _has_beat_line(entry):
+        if not _is_typed(entry) and _has_beat_line(entry):  # a typed message that quotes the line is not the wake
             return not _person_follows(after[index + 1:])
     return (last_message or "").strip() == "."
 
 
 def _log(session_id, text):
-    folder = os.path.dirname(state_path(session_id))
-    os.makedirs(folder, exist_ok=True)
-    from datetime import datetime, timezone
-    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-    with open(os.path.join(folder, "audit.log"), "a", encoding="utf-8") as handle:
-        handle.write(f"{stamp} {session_id} {text}\n")
+    """One line in the audit log. A log that cannot be written never stops the timer or a beat."""
+    try:
+        folder = os.path.dirname(state_path(session_id))
+        os.makedirs(folder, exist_ok=True)
+        from datetime import datetime, timezone
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        with open(os.path.join(folder, "audit.log"), "a", encoding="utf-8") as handle:
+            handle.write(f"{stamp} {session_id} {text}\n")
+    except Exception:
+        pass
 
 
 def _clean(folder):
@@ -390,7 +436,16 @@ def _ended_since(path, start):
 
 
 def arm(hook):
-    """The Stop hook's timer: runs until it is due to beat (exit 2, the beat line on stderr) or has
+    """The Stop hook's timer, behind a guard: any failure ends it silently with exit 0, because stderr
+    on exit 2 is the wake text and a traceback or exit 1 at every Stop is worse than no heartbeat."""
+    try:
+        return _arm(hook)
+    except Exception:
+        return 0
+
+
+def _arm(hook):
+    """The timer itself: runs until it is due to beat (exit 2, the beat line on stderr) or has
     no reason left to stay (exit 0). A newer timer for the same session takes over the state file
     and this one leaves. A disarm that comes after this timer started (even before it wrote any
     state) leaves a tombstone, and the timer leaves too; a Stop after the disarm starts later and arms."""
@@ -417,13 +472,15 @@ def arm(hook):
     beats = old.get("beats") if isinstance(old.get("beats"), int) else 0
     if fired is None or _person_follows(_after(entries, fired)):
         beats = 0
-    if beats >= math.ceil(numbers["heartbeat_max_hours"] * 60 / numbers["heartbeat_idle_minutes"]) + 1:
-        return 0
     chosen, chain = claude_pid()
+    where = f"claude_pid={chosen} chain={json.dumps(chain)}"  # on every line a timer writes, so once per timer
+    if beats >= math.ceil(numbers["heartbeat_max_hours"] * 60 / numbers["heartbeat_idle_minutes"]) + 1:
+        _log(session_id, f"cap beats={beats} {where}")
+        return 0
     state = {"pid": os.getpid(), "claude_pid": chosen, "chain": chain, "since": since, "off": old.get("off"),
              "beats": beats, "transcript": transcript, "background_tasks": hook.get("background_tasks")}
     previous = None
-    if fired is not None:
+    if fired is not None and not _person_before_beat(entries, fired):  # else the next request is theirs, not the beat's
         verdict, usage = audit(entries, fired)
         previous = usage
         if verdict == "expired":
@@ -433,21 +490,26 @@ def arm(hook):
                 if _ended_since(path, start):
                     return 0
                 write_state(path, state)
-                _log(session_id, f"expired write={written} read={read}")
                 print(OFF_LINE.format(write=round(written / 1000), read=round(read / 1000)), file=sys.stderr)
+                _log(session_id, f"expired write={written} read={read} {where}")
                 return 2
     with _Lock(path):
         if _ended_since(path, start):
             return 0
         write_state(path, state)
     while True:
-        if read_state(path).get("pid") != os.getpid() or parent_gone(chosen):
+        if read_state(path).get("pid") != os.getpid():
+            return 0
+        if parent_gone(chosen):
+            _log(session_id, f"parent_gone {where}")
             return 0
         verdict = decide(read_entries(transcript), time.time(), numbers, unit, state)
         if verdict in ("wait", "busy"):
             time.sleep(unit / 2)
             continue
         if verdict != "fire":
+            if verdict != "unarmed":  # a small or 5-minute-cache chat is the common case, not worth a line per turn
+                _log(session_id, f"{verdict} {where}")
             return 0
         with _Lock(path):  # a disarm or a newer timer may have taken the state since the loop's check
             current = read_state(path)
@@ -457,10 +519,10 @@ def arm(hook):
             current["beats"] = beats + 1
             write_state(path, current)
             prev = previous or {}
-            _log(session_id, "beat prev_write={} prev_read={}".format(
-                prev.get("cache_creation_input_tokens", 0) if previous else "-",
-                prev.get("cache_read_input_tokens", 0) if previous else "-"))
             print(BEAT_LINE, file=sys.stderr)
+            _log(session_id, "beat prev_write={} prev_read={} {}".format(
+                prev.get("cache_creation_input_tokens", 0) if previous else "-",
+                prev.get("cache_read_input_tokens", 0) if previous else "-", where))
             return 2
 
 

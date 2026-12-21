@@ -136,7 +136,7 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(hb.decide(e, T0 + 52 * U, NUM, U, {}), "busy")
         done = e + [result(T0 + 4 * U, "t1")]
         self.assertFalse(hb.tool_running(done))
-        self.assertEqual(hb.decide(done, T0 + 52 * U, NUM, U, {}), "fire")
+        self.assertEqual(hb.decide(done, T0 + 54 * U, NUM, U, {}), "fire")  # 50 units after the last result
 
     def test_running_foreground_tool_is_busy(self):
         e = [prompt(T0), req(T0 + 1 * U, "m1", 70000, 500, 500, tools=("t1",))]
@@ -151,7 +151,31 @@ class DecideTest(unittest.TestCase):
     def test_background_task_with_immediate_result_is_not_busy(self):
         e = [warm(T0 + 0 * U), result(T0 + 1 * U, "t1")]
         e[0]["message"]["content"] = [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]
-        self.assertEqual(hb.decide(e, T0 + 50 * U, NUM, U, {}), "fire")
+        self.assertEqual(hb.decide(e, T0 + 50 * U, NUM, U, {}), "wait")  # the result is newer: its response is due
+        self.assertEqual(hb.decide(e, T0 + 51 * U, NUM, U, {}), "fire")  # 50 units after the result
+
+    def test_a_prompt_newer_than_the_last_response_restarts_the_idle_clock(self):
+        e = [warm(), prompt(T0 + 51 * U)]  # typed late; the model has not written its first line yet
+        self.assertEqual(hb.decide(e, T0 + 52 * U, NUM, U, {}), "wait")
+        self.assertEqual(hb.decide(e, T0 + 101 * U, NUM, U, {}), "fire")  # 50 units after the prompt
+        self.assertEqual(hb.decide(e, T0 + 106 * U, NUM, U, {}), "stand_down")
+
+    def test_a_tool_result_newer_than_the_last_response_restarts_the_idle_clock(self):
+        e = [prompt(T0), req(T0 + 1 * U, "m1", 70000, 500, 500, tools=("t1",)), result(T0 + 52 * U, "t1")]
+        self.assertFalse(hb.tool_running(e))
+        self.assertEqual(hb.decide(e, T0 + 53 * U, NUM, U, {}), "wait")
+
+    def test_a_queued_command_newer_than_the_last_response_restarts_the_idle_clock(self):
+        queued = {"type": "attachment", "timestamp": iso(T0 + 51 * U), "attachment": {"type": "queued_command", "prompt": "more"}}
+        self.assertEqual(hb.decide([warm(), queued], T0 + 52 * U, NUM, U, {}), "wait")
+
+    def test_local_command_output_does_not_restart_the_idle_clock(self):
+        local = dict(prompt(T0 + 40 * U, "<local-command-stdout>x</local-command-stdout>"), isMeta=True)
+        self.assertEqual(hb.decide([warm(), local], T0 + 50 * U, NUM, U, {}), "fire")
+
+    def test_a_prompt_answered_by_a_later_response_changes_nothing(self):
+        e = [warm(), prompt(T0 + 10 * U), warm(T0 + 11 * U, mid="m2")]
+        self.assertEqual(hb.decide(e, T0 + 60 * U, NUM, U, {}), "fire")  # request m2 started at T0+10
 
     def test_switch_and_state_turn_it_off(self):
         e = [warm()]
@@ -281,6 +305,20 @@ class BeatTurnTest(unittest.TestCase):
         nested = {"type": "attachment", "timestamp": iso(T0 + 1 * U), "attachment": {"items": [{"prompt": hb.BEAT_LINE + " (x)"}]}}
         self.assertTrue(hb.beat_turn([nested], T0, "ok"))
         self.assertTrue(hb.beat_turn([self.wake(T0 + 1 * U)], T0, "ok"))
+
+    def test_a_wrapped_wake_line_is_still_found(self):
+        for text in ("Stop hook feedback: " + hb.BEAT_LINE, "<system-reminder>\n" + hb.BEAT_LINE + "\n</system-reminder>"):
+            self.assertTrue(hb.beat_turn([self.wake(T0 + 1 * U, text)], T0, "ok"), text)
+            later = self.origin(prompt(T0 + 2 * U), "human")
+            self.assertFalse(hb.beat_turn([self.wake(T0 + 1 * U, text), later], T0, "."), text)
+        queued = {"type": "attachment", "timestamp": iso(T0 + 1 * U),
+                  "attachment": {"type": "queued_command", "prompt": "Stop hook feedback: " + hb.BEAT_LINE}}
+        self.assertTrue(hb.beat_turn([queued], T0, "ok"))
+
+    def test_a_typed_message_that_quotes_the_line_is_not_the_wake(self):
+        quoted = self.origin(self.wake(T0 + 1 * U, "why does it say: " + hb.BEAT_LINE), "human")
+        self.assertFalse(hb.beat_turn([quoted], T0, "ok"))
+        self.assertTrue(hb.beat_turn([quoted, self.wake(T0 + 2 * U)], T0, "ok"))  # the real wake comes after the quote
 
     def test_a_wake_before_the_beat_does_not_count(self):
         self.assertFalse(hb.beat_turn([self.wake(T0 - 1 * U)], T0, "ok"))
@@ -604,7 +642,8 @@ class TimerTest(unittest.TestCase):
         self.assertAlmostEqual(state["since"], now - 479 * unit, places=3)
         self.assertEqual(state["beats"], 1)
         self.assertNotIn("beat_fired_at", state)
-        self.assertEqual(self.audit_lines(), [])
+        self.assertEqual(len(self.audit_lines()), 1)
+        self.assertIn(" s1 deadline ", self.audit_lines()[0])
 
     def test_typed_message_after_beat_resets_since(self):
         unit = 0.05
@@ -648,7 +687,8 @@ class TimerTest(unittest.TestCase):
                                       warm(now - 49.5 * unit, mid="m2")])
         self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=11)  # ceil(8 * 60 / 50) + 1
         self.assertEqual(self.run_script(self.hook(transcript, last="ok"), unit), (0, ""))
-        self.assertEqual(self.audit_lines(), [])
+        self.assertEqual(len(self.audit_lines()), 1)
+        self.assertIn(" s1 cap ", self.audit_lines()[0])
 
     def test_expired_beat_turns_session_off_once(self):
         unit = 0.05
@@ -666,7 +706,102 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertIn(" s1 expired write=90000 read=1000", lines[0])
         self.assertEqual(self.run_script(self.hook(transcript, last="ok"), unit), (0, ""))
+        self.assertEqual(len(self.log_lines("expired")), 1)  # the later turn is logged as off; the expiry is logged once
+
+    def log_lines(self, word):
+        return [line for line in self.audit_lines() if f" s1 {word}" in line]
+
+    def test_the_stand_down_is_logged_with_the_parent_chain(self):
+        unit = 0.05
+        transcript = self.idle_transcript(56, unit)
+        self.assertEqual(self.run_script(self.hook(transcript), unit), (0, ""))
+        lines = self.log_lines("stand_down")
+        self.assertEqual(len(lines), 1, self.audit_lines())
+        self.assertIn(f" claude_pid={os.getpid()} chain=[[{os.getpid()},", lines[0])
         self.assertEqual(len(self.audit_lines()), 1)
+
+    def test_the_deadline_is_logged(self):
+        unit = 0.05
+        start = time.time() - 49 * unit
+        transcript = self.transcript([prompt(start), warm(start + 0.001)])
+        self.put_state(since=time.time() - 479.5 * unit, beat_fired_at=start - 1, beats=1)
+        self.assertEqual(self.run_script(self.hook(transcript, last="."), unit), (0, ""))
+        self.assertEqual(len(self.log_lines("deadline")), 1, self.audit_lines())
+
+    def test_the_beat_cap_is_logged(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 49.6 * unit
+        transcript = self.transcript([prompt(now - 100 * unit), warm(now - 99.9 * unit), prompt(fired + 0.01),
+                                      warm(now - 49.5 * unit, mid="m2")])
+        self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=11)
+        self.assertEqual(self.run_script(self.hook(transcript, last="ok"), unit), (0, ""))
+        self.assertEqual(len(self.log_lines("cap")), 1, self.audit_lines())
+
+    def test_a_session_that_is_off_logs_it(self):
+        self.put_state(off="expired")
+        self.assertEqual(self.run_script(self.hook(self.idle_transcript(10, 0.05))), (0, ""))
+        self.assertEqual(len(self.log_lines("off")), 1, self.audit_lines())
+
+    def test_a_vanished_parent_is_logged(self):
+        unit = 0.05
+        stderr = io.StringIO()
+        env = {"CHIEF_HOME": self.home, "MAESTRO_HEARTBEAT_UNIT_SECONDS": str(unit)}
+        with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(hb, "parent_gone", return_value=True), \
+                contextlib.redirect_stderr(stderr):
+            self.assertEqual(hb.arm(self.hook(self.idle_transcript(5, unit))), 0)
+        self.assertEqual(len(self.log_lines("parent_gone")), 1, self.audit_lines())
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_an_unarmed_session_logs_nothing(self):
+        small = self.transcript([prompt(time.time() - 0.2), warm(time.time() - 0.1, read=100)])
+        self.assertEqual(self.run_script(self.hook(small)), (0, ""))
+        self.assertEqual(self.audit_lines(), [])
+
+    def test_an_error_in_the_timer_is_silent_and_exits_zero(self):
+        blocker = os.path.join(self.tmp.name, "blocker")
+        Path(blocker).write_text("a file where the chief home should be")
+        env = dict(self.env(0.05), CHIEF_HOME=os.path.join(blocker, "home"))
+        with open(self.hook_file(self.hook(self.idle_transcript(49.5, 0.05)))) as stdin:
+            done = subprocess.run([sys.executable, "-B", str(SCRIPT)], stdin=stdin, capture_output=True, text=True,
+                                  env=env, timeout=20)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+
+    def test_an_error_while_loading_the_numbers_is_silent(self):
+        stderr = io.StringIO()
+        env = {"CHIEF_HOME": self.home, "MAESTRO_HEARTBEAT_UNIT_SECONDS": "0.05"}
+        with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(hb, "load_numbers", side_effect=ImportError("x")), \
+                contextlib.redirect_stderr(stderr):
+            self.assertEqual(hb.arm(self.hook(self.idle_transcript(49.5, 0.05))), 0)
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_a_log_that_cannot_be_written_still_sends_the_beat(self):
+        os.makedirs(os.path.join(self.home, "heartbeat", "audit.log"))  # a folder where the log file belongs
+        code, err = self.run_script(self.hook(self.idle_transcript(49.5, 0.05)))
+        self.assertEqual((code, err), (2, hb.BEAT_LINE + "\n"))
+        self.assertEqual(self.state()["beats"], 1)
+        self.assertIn("beat_fired_at", self.state())
+
+    def test_a_person_before_the_wake_line_stops_the_audit_judging_their_message(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 50 * unit
+        entries = [prompt(now - 100 * unit), warm(now - 99.9 * unit), self.typed(fired + 0.4 * unit, "human"),
+                   self.wake(now - 49.55 * unit), req(now - 49.5 * unit, "m2", 1000, 90000, 90000)]  # a big paste, written cold
+        self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=1)
+        code, err = self.run_script(self.hook(self.transcript(entries), last="ok"), unit)
+        self.assertEqual((code, err), (2, hb.BEAT_LINE + "\n"))  # a new beat, not the off line
+        self.assertIsNone(self.state().get("off"))
+        self.assertEqual(self.log_lines("expired"), [])
+
+    def test_a_task_before_the_wake_line_also_stops_the_audit(self):
+        entries = [prompt(T0), warm(T0 + 0.1 * U), self.typed(T0 + 1 * U, "task-notification"), self.wake(T0 + 2 * U),
+                   req(T0 + 3 * U, "m2", 1000, 90000, 90000)]
+        self.assertTrue(hb._person_before_beat(entries, T0 + 0.5 * U))
+        entries = [prompt(T0), warm(T0 + 0.1 * U), self.wake(T0 + 1 * U), self.typed(T0 + 2 * U, "human"),
+                   req(T0 + 3 * U, "m2", 1000, 90000, 90000)]
+        self.assertFalse(hb._person_before_beat(entries, T0 + 0.5 * U))
+        self.assertFalse(hb._person_before_beat([prompt(T0), warm(T0 + 0.1 * U), req(T0 + 3 * U, "m2", 1, 1, 1)], T0 + 0.5 * U))
 
     def test_bad_stdin_exits_zero(self):
         self.assertEqual(self.run_script("x"), (0, ""))
