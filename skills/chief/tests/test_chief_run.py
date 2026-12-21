@@ -520,6 +520,18 @@ class BoardTest(Workspace):
         agent = next(a for a in self.board()["runs"][0]["agents"] if a["id"] != "chief")
         self.assertEqual(agent["status"], "done")
 
+    def test_a_store_rebuilt_by_another_process_never_serves_a_stale_summary(self):
+        run = self.start(title="Rebuilt")
+        path, rest = self.queued("q5", run, brief_later=True)
+        self.assertEqual([a["id"] for a in self.board()["runs"][0]["agents"] if a["id"] != "chief"], [])
+        other = chief.store_module().Store(chief.store_path())  # another dashboard version: it rebuilds the tables
+        other.set_meta("schema", "0")
+        chief.store_module().Store(chief.store_path()).close()
+        other.close()
+        with open(path, "a") as handle:
+            handle.write("".join(json.dumps(line) + "\n" for line in rest))
+        self.assertEqual([a["role"] for a in self.board()["runs"][0]["agents"] if a["id"] != "chief"], ["plan-review"])
+
     def test_a_running_codex_job_whose_process_is_gone_shows_stopped(self):
         run = self.start(title="X")
         self.codex_record(run, "ghost", status="running", pid=99999999, ended=None, usage=None)

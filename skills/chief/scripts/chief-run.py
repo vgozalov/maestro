@@ -66,7 +66,7 @@ BUCKET_SECONDS = 600  # spend is kept in 10-minute buckets for the sparkline and
 VERDICT = re.compile(r"^\W*(?:status\W*)?(DONE_WITH_CONCERNS|DONE|BLOCKED|FAILED|NEEDS_CONTEXT|APPROVED|CHANGES(?:_REQUESTED)?)\b", re.I)
 DEFAULT_DAYS = 14
 DASHBOARD_APP = "chief-dashboard"
-DASHBOARD_VERSION = 11  # a running dashboard older than this is replaced by the next run
+DASHBOARD_VERSION = 12  # a running dashboard older than this is replaced by the next run
 DEFAULT_PORT = int(os.environ.get("CHIEF_DASHBOARD_PORT") or 8765)
 COLLECT_SECONDS = 3  # the collector rebuilds the board this often; a request serves its last build
 INDEX_AGENT_KEYS = ("id", "kind", "role", "provider", "model", "status", "superseded", "cost_usd")  # what the board's index keeps per agent; /run.json has the rest
@@ -673,8 +673,8 @@ def parse_messages(lines, prices, start=None, end=None, sidechain=None, seen=Non
 
 _STORES = {}
 _STORE_LOCK = threading.Lock()
-_SUMMARIES = {}  # (path, version, prices key) -> a subagent's summary; bounded below
-_CHIEF_SUMMARIES = {}  # (run key, window, sessions and versions, prices key) -> its chief sessions' summaries
+_SUMMARIES = {}  # (path, read stamp, meta stamp, prices key) -> a subagent's summary; bounded below
+_CHIEF_SUMMARIES = {}  # (run key, window, sessions and read stamps, prices key) -> its chief sessions' summaries
 
 
 @functools.lru_cache(maxsize=1)
@@ -756,6 +756,12 @@ def context_parts(rows, first, start=None, end=None, last=None):
     return tokens
 
 
+def read_stamp(file):
+    """What a stored file's facts were read from: its bytes and lines read, their checksum and whether its rows were
+    kept. A cache keyed by this stays right when another process rebuilds the store, which restarts every version."""
+    return (file["offset"], file["lines"], file["checksum"], file["kept"])
+
+
 def meta_stamp(path):
     try:
         return os.stat(path).st_mtime_ns
@@ -769,7 +775,7 @@ def subagent_summary(store, path, prices, price_key):
     report back through a tool call ends on that call's result)."""
     file = store.sync(path, transcript_facts)
     meta_path = path[: -len(".jsonl")] + ".meta.json"
-    key = (path, file["version"], meta_stamp(meta_path), price_key)
+    key = (path, read_stamp(file), meta_stamp(meta_path), price_key)
     if key not in _SUMMARIES:
         tag = RUN_TAG.search(file["head"] or "") if file["head_ok"] else None
         summary = None
@@ -946,7 +952,7 @@ def chief_sessions(config_dir, run, prices, since, candidates=None):
                     found.append((path, file, store.names_dir(path, run["dir"])))  # an id alone is a loose match
                     break
     start, end = parse_time(run["started"]) - 120, parse_time(run.get("ended"))
-    key = (run.get("key"), start, end, tuple((path, file["version"]) for path, file, _ in found), prices_key(prices))
+    key = (run.get("key"), start, end, tuple((path, read_stamp(file)) for path, file, _ in found), prices_key(prices))
     if key not in _CHIEF_SUMMARIES:
         seen = set()  # the records each session counts; a resumed chat's copy of an earlier one's is not counted again
         summaries = [summarize_records(store.records(path), prices, start=start, end=end, sidechain=False, seen=seen) for path, _, _ in found]

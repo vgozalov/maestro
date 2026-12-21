@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.2 (2026-12-21)
+
+### Dashboard: no stale agent rows after the store is rebuilt
+
+- The dashboard kept each transcript's summary in memory under the store's version counter for that file. When another process rebuilt the store (an older or newer dashboard, or `chief-run.py board` after a schema change), the counters started again and the dashboard could serve the summary of an earlier state of the file until it restarted: subagents missing, or a stale status. The summaries are now keyed by what was read from the file (bytes, lines, checksum), so a rebuild never matches an old entry.
+- `DASHBOARD_VERSION` is now 12, so a running dashboard is replaced.
+
 ## 1.3.1 (2026-12-21)
 
 ### Dashboard: subagents show again, and show when they finish
