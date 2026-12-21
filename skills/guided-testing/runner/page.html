@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Guided test page</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font: 18px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: #1b1f24; background: #fff; }
+main { max-width: 40rem; margin: 0 auto; padding: 1rem; }
+h1 { font-size: 1.25rem; margin: .25rem 0 .5rem; }
+h2 { font-size: 1.15rem; margin: 0 0 .5rem; }
+.practice { background: #fff3bf; border: 3px solid #7a5d00; padding: .75rem; font-weight: 700; }
+.panel { border: 1px solid #9aa4ae; border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+.quiet { color: #47525d; font-size: .95rem; margin: 0 0 .25rem; }
+.alert { border: 2px solid #a40000; background: #fff0f0; padding: .75rem; }
+.actions { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: 1rem; }
+button { font: inherit; min-height: 44px; padding: .5rem 1.1rem; border-radius: 6px; border: 2px solid #1b1f24; background: #1b1f24; color: #fff; cursor: pointer; }
+button.second { background: #fff; color: #1b1f24; }
+button:disabled { opacity: .5; cursor: default; }
+:focus-visible { outline: 3px solid #0b57d0; outline-offset: 2px; }
+fieldset { border: 0; padding: 0; margin: 0; }
+label.choice { display: flex; gap: .6rem; align-items: center; min-height: 44px; padding: .25rem .6rem; border: 1px solid #9aa4ae; border-radius: 6px; margin: .4rem 0; }
+input[type=radio] { width: 1.3rem; height: 1.3rem; flex: none; }
+textarea { width: 100%; min-height: 6rem; font: inherit; }
+dl dt { font-weight: 600; }
+dl dd { margin: 0 0 .6rem; }
+#component { min-height: 3rem; overflow-x: auto; }
+[hidden] { display: none !important; }
+</style>
+<script>window.gtConfig = /*GT_CONFIG*/null;</script>
+</head>
+<body>
+<main>
+<p id="practice" class="practice" hidden>PRACTICE PAGE. Nothing here reaches the service. The part below is a stand-in for the real component, so what it shows proves nothing about the service.</p>
+<h1 id="title"></h1>
+<p id="time" class="quiet"></p>
+<form id="step" class="panel" novalidate>
+  <p id="progress" class="quiet"></p>
+  <h2 id="heading" tabindex="-1"></h2>
+  <div id="body"></div>
+  <p id="problem" class="alert" role="alert" hidden></p>
+  <div id="actions" class="actions"></div>
+</form>
+<p id="load-problem" class="alert" role="alert" hidden></p>
+<section class="panel" aria-label="The part being tested">
+  <div id="component"></div>
+</section>
+</main>
+<script>
+(function () {
+  "use strict";
+  var cfg = window.gtConfig, steps = [], at = 0, answers = {}, over = false, part = null;
+  var STOPPED = "The answers could not be sent: the terminal has stopped this page (its time ran out, or Ctrl-C was pressed). Go back to the terminal.";
+  var byId = function (id) { return document.getElementById(id); };
+  cfg.do.forEach(function (text) { steps.push({ kind: "do", text: text }); });
+  cfg.ask.forEach(function (a) { steps.push({ kind: "ask", row: a.row, question: a.question, choices: a.choices }); });
+  steps.push({ kind: "send" });
+
+  function post(path, body, keep) {
+    body.token = cfg.token;
+    return fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive: !!keep, cache: "no-store" }).then(function (r) {
+      if (r.status === 409) finish("This page was opened again in another tab or window, so this one can no longer send. Use the newest one, or reload this one to use it here.");
+      return r;
+    });
+  }
+  function tell(kind, extra, keep) {
+    var body = extra || {};
+    body.kind = kind;
+    return post("event", body, keep).catch(function () {});
+  }
+  function make(tag, text, attrs) {
+    var node = document.createElement(tag);
+    if (text) node.textContent = text;
+    Object.keys(attrs || {}).forEach(function (k) { node.setAttribute(k, attrs[k]); });
+    return node;
+  }
+  function button(text, onClick, second) {
+    var b = make("button", text, { type: onClick ? "button" : "submit" });
+    if (second) b.className = "second";
+    if (onClick) b.addEventListener("click", onClick);
+    byId("actions").appendChild(b);
+  }
+  function problem(text) {
+    byId("problem").textContent = text || "";
+    byId("problem").hidden = !text;
+  }
+  function save(row, value) {
+    answers[row] = value;
+    tell("draft", { answers: answers });
+  }
+  function current() {
+    var s = steps[at], picked;
+    if (s.kind !== "ask") return "";
+    if (s.choices.length) {
+      picked = byId("body").querySelector("input:checked");
+      return picked ? picked.value : "";
+    }
+    return byId("answer").value.trim();
+  }
+  function go(to, focus) {
+    at = to;
+    render(focus);
+  }
+  function next() {
+    var s = steps[at], value;
+    if (s.kind === "ask") {
+      value = current();
+      if (!value) return problem(s.choices.length ? "Choose one answer. If you are not sure, choose: cannot tell." : "Type what you saw, or press Cannot tell.");
+      save(s.row, value);
+    }
+    if (s.kind === "send") return send();
+    go(at + 1, true);
+  }
+  function finish(text) {
+    over = true;
+    byId("progress").textContent = "";
+    byId("heading").textContent = text;
+    byId("body").textContent = "";
+    byId("actions").textContent = "";
+    problem("");
+    byId("time").textContent = "";
+    byId("heading").focus();
+  }
+  function send() {
+    var b = byId("actions").querySelector("button[type=submit]");
+    b.disabled = true;
+    post("answers", { answers: answers }).then(function (r) {
+      if (r.ok) return finish("Saved. Go back to the terminal. You can close this page.");
+      return r.json().catch(function () { return {}; }).then(function (data) {
+        b.disabled = false;
+        var rows = r.status === 422 ? data.secret || data.choice || [] : [];
+        if (r.status === 409) return;
+        if (rows.length) {
+          steps.forEach(function (s, i) { if (s.row === rows[0]) at = i; });
+          render(true);
+          return problem(data.secret ? "That looks like a key or a secret, so it was not kept. Type the answer again without it." : "Choose one of the answers shown.");
+        }
+        problem(r.status === 410 ? STOPPED : "The answers were refused. Reload this page, then send them again.");
+      });
+    }).catch(function () {
+      b.disabled = false;
+      problem(STOPPED);
+    });
+  }
+  function render(focus) {
+    var s = steps[at], body = byId("body"), asked = cfg.ask.length, list, field, box;
+    body.textContent = "";
+    byId("actions").textContent = "";
+    problem("");
+    byId("progress").textContent = "Step " + (at + 1) + " of " + steps.length;
+    if (s.kind === "do") {
+      byId("heading").textContent = "Do this";
+      body.appendChild(make("p", s.text));
+      body.appendChild(make("p", "The part to use is below this box.", { class: "quiet" }));
+      button("Done, next");
+    } else if (s.kind === "ask") {
+      byId("heading").textContent = s.question;
+      if (s.choices.length) {
+        field = make("fieldset", "", { "aria-labelledby": "heading" });
+        s.choices.concat(["cannot tell"]).forEach(function (c, i) {
+          var label = make("label", "", { class: "choice" }), input = make("input", "", { type: "radio", name: "answer", value: c, id: "c" + i });
+          if (answers[s.row] === c) input.checked = true;
+          label.appendChild(input);
+          label.appendChild(document.createTextNode(c));
+          field.appendChild(label);
+        });
+        body.appendChild(field);
+      } else {
+        box = make("textarea", "", { id: "answer", "aria-labelledby": "heading", maxlength: "2000" });
+        box.value = answers[s.row] && answers[s.row] !== "cannot tell" ? answers[s.row] : "";
+        body.appendChild(box);
+      }
+      body.appendChild(make("p", "Question " + (at - cfg.do.length + 1) + " of " + asked + ". Answer what you saw, not what should happen.", { class: "quiet" }));
+      button("Next");
+      if (!s.choices.length) button("Cannot tell", function () { save(s.row, "cannot tell"); go(at + 1, true); }, true);
+    } else {
+      byId("heading").textContent = "Check your answers, then send them";
+      list = make("dl");
+      cfg.ask.forEach(function (a) {
+        list.appendChild(make("dt", a.question));
+        list.appendChild(make("dd", answers[a.row] || "(no answer)"));
+      });
+      body.appendChild(list);
+      button("Send answers");
+    }
+    if (at > 0) button("Back", function () { go(at - 1, true); }, true);
+    if (focus) byId("heading").focus();
+  }
+  function clock() {
+    var left = Math.max(0, Math.round((cfg.ends - Date.now()) / 60000)), when;
+    if (over) return;
+    if (Date.now() >= cfg.ends) return finish("Time is up. The terminal kept what this page had sent. Go back to the terminal.");
+    when = new Date(cfg.ends).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    byId("time").textContent = "This page stops at " + when + " (" + (left < 1 ? "less than a minute" : left + (left === 1 ? " minute" : " minutes")) + " left).";
+  }
+
+  var api = {
+    mount: byId("component"),
+    practice: cfg.practice,
+    values: cfg.values,
+    loaded: function () { tell("loaded"); },
+    failed: function (reason) {
+      var why = String(reason || "no reason given");
+      byId("load-problem").textContent = "The part being tested did not load (" + why + "). What to do: check that this computer is online, turn off any ad or content blocker for this page, then reload the page. If it still does not load, answer with what you see and send: the answers are then saved as inconclusive, not as a no.";
+      byId("load-problem").hidden = false;
+      tell("failed", { reason: why });
+    },
+    reported: function (what) { tell("reported", { what: String(what || "") }); },
+    left: function (to) { tell("left", { to: String(to || "") }, true); },
+    loadScript: function (src, then) {
+      var tag = make("script", "", { src: src, async: "" });
+      tag.onload = function () {
+        try { if (then) then(); } catch (e) { api.failed("the page file stopped: " + e.message); }
+      };
+      tag.onerror = function () { api.failed("its script did not load from " + new URL(src).host); };
+      document.head.appendChild(tag);
+    }
+  };
+  window.gtPage = {
+    component: function (def) {
+      part = def;
+      var run = def && def[cfg.practice ? "practice" : "real"];
+      if (typeof run !== "function") return api.failed("the page file has no " + (cfg.practice ? "practice" : "real") + " part");
+      try { run(api); } catch (e) { api.failed("the page file stopped: " + e.message); }
+    }
+  };
+
+  cfg.ends = Date.now() + cfg.seconds * 1000;
+  document.title = (cfg.practice ? "PRACTICE: " : "") + cfg.title;
+  byId("title").textContent = cfg.title;
+  byId("practice").hidden = !cfg.practice;
+  byId("step").addEventListener("submit", function (e) { e.preventDefault(); if (!over) next(); });
+  window.addEventListener("pagehide", function () { if (!over) tell("closed", null, true); });
+  if (window.navigation) window.navigation.addEventListener("navigate", function (e) {
+    var to = new URL(e.destination.url);
+    if (!over && !e.destination.sameDocument && e.navigationType !== "reload" && !e.downloadRequest && to.origin !== location.origin) api.left(to.origin + to.pathname);
+  });
+  window.addEventListener("load", function () { if (!part) api.failed("the page file did not call gtPage.component"); });
+  render(false);
+  clock();
+  setInterval(clock, 15000);
+})();
+</script>
+<!--GT_COMPONENT-->
+</body>
+</html>
