@@ -5,7 +5,9 @@ current usage of both accounts and the routing pick to the orchestrator's contex
 It never blocks a spawn over usage; some jobs need one provider's model or capability. With
 --require-lean-agents it does block one thing: a Claude spawn without a lean agent type (none, or
 general-purpose), which would load every skill, MCP tool and connector into the worker. The denial
-names maestro's worker, reviewer and scout agents instead.
+names maestro's worker, reviewer and scout agents instead. With --require-model it also blocks a
+Claude spawn without a model (a fork excepted, which always runs on the session's model): an omitted
+model silently inherits the session's, usually the most expensive one.
 
 Register it once per project in .claude/settings.json under "hooks" (adjust the path for a
 global install in ~/.claude/skills):
@@ -20,7 +22,8 @@ global install in ~/.claude/skills):
 The maestro plugin registers it itself (hooks/claude-code.json) with --during-chief-run: it then
 stays silent unless a chief run is active in the session's repository (the chief-run marker
 that git-check.py --start-run creates), so ordinary sessions never wait on a usage read. The
-plugin also passes --require-lean-agents, since it ships those agents; a project install does not.
+plugin also passes --require-lean-agents, since it ships those agents, and --require-model; a
+project install passes neither.
 """
 import importlib.util
 import json
@@ -99,6 +102,22 @@ def heavy_agent_spawn(hook_input):
     return agent_type.strip() in HEAVY_AGENT_TYPES
 
 
+def modelless_agent_spawn(hook_input):
+    """True for an Agent spawn that names no model, so it would inherit the session's; forks always do."""
+    if hook_input.get("tool_name") not in ("Agent", "Task"):
+        return False
+    tool_input = hook_input.get("tool_input") or {}
+    if (tool_input.get("subagent_type") or "").strip() == "fork":
+        return False
+    return not (tool_input.get("model") or "").strip()
+
+
+def modelless_agent_reason():
+    return ("During a chief run, every agent spawn names its model: without one it inherits this session's model, "
+            "usually the most expensive. Spawn again with the model pick-tier.py prints for the role; keep the brief "
+            "and the agent type.")
+
+
 def deny_output(reason):
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                    "permissionDecisionReason": reason}}
@@ -124,6 +143,9 @@ def main():
             return 0
         if "--require-lean-agents" in sys.argv[1:] and heavy_agent_spawn(hook_input):
             print(json.dumps(deny_output(heavy_agent_reason())))
+            return 0
+        if "--require-model" in sys.argv[1:] and modelless_agent_spawn(hook_input):
+            print(json.dumps(deny_output(modelless_agent_reason())))
             return 0
         usage = load_usage_check()
         readings = usage.read_usage(CACHE_SECONDS)

@@ -138,5 +138,33 @@ class LeanAgentHookTest(unittest.TestCase):
         self.assertEqual(json.loads(out.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
 
 
+class ModelRequiredHookTest(unittest.TestCase):
+    def spawn(self, **tool_input):
+        return {"tool_name": "Agent", "tool_input": tool_input}
+
+    def test_a_spawn_without_a_model_is_modelless(self):
+        self.assertTrue(hook.modelless_agent_spawn(self.spawn(subagent_type="maestro:worker")))
+        self.assertTrue(hook.modelless_agent_spawn(self.spawn(subagent_type="maestro:reviewer", model=" ")))
+
+    def test_a_named_model_a_fork_and_other_tools_pass(self):
+        self.assertFalse(hook.modelless_agent_spawn(self.spawn(subagent_type="maestro:worker", model="sonnet")))
+        self.assertFalse(hook.modelless_agent_spawn(self.spawn(subagent_type="fork")))
+        self.assertFalse(hook.modelless_agent_spawn({"tool_name": "Bash", "tool_input": {"command": "ls"}}))
+
+    def test_during_a_chief_run_a_modelless_spawn_is_denied(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as repo:
+            subprocess.run(["git", "init", "-q", repo], check=True)
+            marker = subprocess.run(["git", "-C", repo, "rev-parse", "--git-path", "chief-run"],
+                                    capture_output=True, text=True, check=True).stdout.strip()
+            Path(repo, marker).write_text("run")
+            payload = json.dumps({"tool_name": "Agent", "tool_input": {"subagent_type": "maestro:worker"}, "cwd": repo})
+            out = subprocess.run([sys.executable, str(SCRIPTS / "usage-before-spawn.py"), "--during-chief-run",
+                                  "--require-lean-agents", "--require-model"], input=payload, capture_output=True, text=True)
+        output = json.loads(out.stdout)["hookSpecificOutput"]
+        self.assertEqual(output["permissionDecision"], "deny")
+        self.assertIn("pick-tier.py", output["permissionDecisionReason"])
+
+
 if __name__ == "__main__":
     unittest.main()
