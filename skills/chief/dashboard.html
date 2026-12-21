@@ -393,7 +393,7 @@ tr.agent.sel td:first-child { box-shadow: inset 2px 0 0 var(--lamp); }
 .state { font: 500 11.5px var(--f-mono); display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; color: var(--muted); }
 .state.running { color: var(--lamp); }
 .state.done { color: var(--gold-lt); }
-.state.blocked, .state.failed, .state.rate_limited { color: var(--bad); }
+.state.blocked, .state.failed, .state.rate_limited, .state.stalled, .state.timed_out { color: var(--bad); }
 .state.running .bulb { animation: flicker 2.4s ease-in-out infinite; }
 .portrait { display: grid; grid-template-columns: 92px 1fr; gap: 14px; align-items: center; }
 .portrait svg { width: 92px; height: 116px; }

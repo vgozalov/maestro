@@ -10,7 +10,7 @@ test_frontmatter() {
   assert_contains "$head" 'name: chief' "name"
   assert_contains "$head" 'description:' "description"
   assert_contains "$head" 'model: opus' "default model"
-  assert_contains "$head" 'tools: Agent, SendMessage, ListAgents, Skill, AskUserQuestion, Bash' "tools"
+  assert_contains "$head" 'tools: Agent, SendMessage, ListAgents, TaskStop, Skill, AskUserQuestion, Bash' "tools"
 }
 
 test_depends_on_skills_shipped_here() {

@@ -1489,6 +1489,48 @@ def money(value):
     return "<$0.01" if 0 < value < 0.005 else f"${value:,.2f}"
 
 
+def task_attempts(run_dir, reset=None):
+    """The spawn hook's count of implement and fix spawns per task; reset drops one task's counts."""
+    path = os.path.join(run_dir, "attempts.json")
+    counts = read_json(path, {})
+    counts = counts if isinstance(counts, dict) else {}
+    if reset is not None:
+        counts = {key: value for key, value in counts.items() if key.split("|")[0] != reset}
+        write_json(path, counts)
+    return counts
+
+
+SETTINGS_DEFAULTS = {"agent_check_minutes": 20, "agent_stop_minutes": 30}
+
+
+def settings():
+    """maestro's numbers: the defaults, overridden by <chief home>/settings.json."""
+    values = dict(SETTINGS_DEFAULTS)
+    stored = read_json(os.path.join(chief_home(), "settings.json"), {})
+    if isinstance(stored, dict):
+        values.update({key: stored[key] for key in SETTINGS_DEFAULTS if isinstance(stored.get(key), (int, float))})
+    return values
+
+
+def stalled_agents(agents, now=None, numbers=None):
+    """Claude agents of a run still working on their task but silent too long: check them, or stop them."""
+    now = time.time() if now is None else now
+    numbers = numbers or settings()
+    found = []
+    for agent in agents:
+        if agent.get("provider") != "claude" or agent.get("role") == "chief":
+            continue
+        if agent.get("status") not in ("running", "stopped") or not agent.get("active"):
+            continue  # done, blocked or failed agents have answered; Codex jobs watch themselves
+        silent = (now - agent["active"]) / 60
+        if silent < numbers["agent_check_minutes"]:
+            continue
+        found.append({"agent_id": agent.get("agent_id"), "task": agent.get("task"), "role": agent.get("role"),
+                      "model": agent.get("model"), "silent_minutes": round(silent),
+                      "action": "stop" if silent >= numbers["agent_stop_minutes"] else "check"})
+    return sorted(found, key=lambda row: -row["silent_minutes"])
+
+
 def summary_markdown(repo, run_dir, config_dir=None, prices=None):
     run = read_run(os.path.normpath(run_dir), repo)
     if run is None:
@@ -2437,6 +2479,13 @@ def main():
     phase.add_argument("--workspace", help="the plan workspace holding progress.md and handoff.md")
     summary = commands.add_parser("summary", help="the cost table for the report")
     summary.add_argument("run")
+    stalled = commands.add_parser("stalled", help="the run's Claude agents silent too long: check (20 min) or stop (30 min);"
+                                  " the numbers come from <chief home>/settings.json")
+    stalled.add_argument("run")
+    attempts = commands.add_parser("attempts", help="each task's implement and fix spawns, counted by the spawn hook;"
+                                   " --reset <task> clears one after the user agrees to more")
+    attempts.add_argument("run")
+    attempts.add_argument("--reset", metavar="TASK")
     commands.add_parser("register", help="add this checkout's existing runs to the shared dashboard")
     archive_command = commands.add_parser("archive", help="hide runs from the dashboard, or bring them back")
     archive_command.add_argument("runs", nargs="*", help="run ids or dashboard keys")
@@ -2477,7 +2526,7 @@ def main():
                               "dashboard": f"{server['url']}?run={urllib.parse.quote(key)}",
                               "dashboard_server": server["server"], **({"dashboard_detail": server["detail"]} if "detail" in server else {}),
                               "tag": f"Run: {run_dir}   Task: <id>   Role: <role>"}))
-        elif args.command in ("phase", "summary"):
+        elif args.command in ("phase", "summary", "stalled", "attempts"):
             run_dir = resolve_run(repo, args.run)
             if not run_dir:
                 raise ValueError(f"no run {args.run} under {runs_root(repo)}")
@@ -2490,6 +2539,13 @@ def main():
                     result.update(dashboard=f"{server['url']}?run={urllib.parse.quote(run_key(repo, state['id']))}",
                                   dashboard_server=server["server"], **({"dashboard_detail": server["detail"]} if "detail" in server else {}))
                 print(json.dumps(result))
+            elif args.command == "attempts":
+                print(json.dumps(task_attempts(run_dir, reset=args.reset)))
+            elif args.command == "stalled":
+                run = read_run(os.path.normpath(run_dir), repo)
+                numbers = settings()
+                print(json.dumps({"stalled": stalled_agents(build_cards([run])[0]["agents"], numbers=numbers),
+                                  "check_minutes": numbers["agent_check_minutes"], "stop_minutes": numbers["agent_stop_minutes"]}))
             else:
                 print(summary_markdown(repo, run_dir))
         elif args.command == "archive":

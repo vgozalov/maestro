@@ -172,13 +172,13 @@ names those test files and packages.
 Full suites — every package's unit and integration tests, and every
 end-to-end or browser suite at each configured viewport or project — run
 once, in the plan's final verification task, after every other task is
-complete. Dispatch it through the task loop like any task: its implementer
-runs every suite, fixes what fails at the cause, re-runs the failing suites
-and those of each package its fixes touched, and the task review covers
-those fixes. When you add this task yourself, compose its brief from the
-repo's test scripts and the plan's Global Constraints. When its run is
-green and it commits nothing, there is no diff to review: ledger
-`Task <N>: complete (no commits, all suites green at <head7>)`.
+complete. Run them yourself with model-routing's `run-gate.py`, in the
+background, the task's commands as arguments (or the repo's test scripts
+when you added the task). Green: ledger
+`Task <N>: complete (gate green at <head7>)`. Red: dispatch a fixer
+through the task loop with the log path it prints; it fixes at the cause,
+the gate runs again, and the task review covers those fixes. The final
+reviewer's brief carries the gate's `changed_tests`.
 
 Break-and-restore checks are not part of this process: TDD's RED run
 already proves each test fails without its code.
@@ -200,7 +200,8 @@ reading reports — keep working; child results arrive on their own.
 When you are genuinely idle, wait in bounded stretches (five to ten
 minutes, where your platform allows), and between stretches post one
 line of status and reconcile your live children: list them, and chase
-any that finished without reporting. A bounded stretch keeps nearly
+any that finished without reporting. In a chief run,
+`chief-run.py stalled <run id>` names the silent ones. A bounded stretch keeps nearly
 all of a long wait's efficiency while guaranteeing a stuck or lost
 child is noticed within minutes, not at the end of the session.
 
@@ -250,34 +251,29 @@ package is path-limited (see "Parallel waves").
   re-reviewer, final reviewer — is the run tag (`Run: <run folder>   Task: <n>
   Role: <role>`, see model-routing's `write-briefs.md`), so the run dashboard
   and cost report see it.
-- Dispatch implementers one at a time by default. Dispatch several in
-  parallel — one **wave** — only when every task in it passes the wave
-  test in "Parallel waves" below.
+- Dispatch the waves `scripts/plan-waves PLAN_FILE` prints, in order:
+  several tasks of one wave in parallel, a one-task wave alone. See
+  "Parallel waves" below.
 
 Template: [implementer-prompt.md](implementer-prompt.md)
 
 ### Parallel waves
 
-Tasks run in parallel in the same worktree when they touch different files.
-A task joins a wave only if all of these hold, judged from each task's **Owns** line (parallel-plans' ownership block) and the pre-flight table. A task without an Owns line never joins a wave:
+Tasks run iTasks run in parallel in the same worktree when they touch different files.
+The plan's Parallel layout is the design. Before Task 1, run
+`scripts/plan-waves PLAN_FILE` (by its absolute path): it keeps that layout
+and splits a wave only where its tasks' **Owns** lines overlap, a task has no
+backticked Owns or owns a frozen path, a task is missing from the layout, or
+a wave passes four tasks. Copy its waves and notes into the ledger. A plan
+without a layout prints one task per wave.
 
-- **Disjoint files:** no file is created, edited, renamed or deleted by more
-  than one task in the wave.
-- **No interface hand-off:** no task in the wave consumes a type, export,
-  schema column, route, fixture or migration number that another task in
-  the wave produces.
-- **No shared generated or aggregate files:** lockfiles, barrel/index
-  files, route or module registries, generated clients/specs and
-  snapshot files count as touched by every task that would change them.
-  Such tasks run in separate waves.
-- **Independent verification:** the tasks' tests do not share a database,
-  port, or build output that a sibling's run would disturb.
+Two checks stay yours, from the pre-flight table, because no Owns line
+shows them: no task in a wave consumes what a sibling produces (a type,
+export, schema column, route, fixture or migration number), and the tasks'
+tests share no database, port or build output a sibling's run would
+disturb. A task that fails either moves to the next wave; ledger why.
 
-If a task fails the test, it starts the next wave. Waves are at most four
-tasks. When the file lists are unclear, dispatch serially — an unverifiable
-"different files" is not disjoint.
-
-**Auto-commit hooks.** If the repo has a Stop hook that commits with `git add -A` (check `.claude/settings.json`, `.claude/settings.local.json` and the user settings), do not end your turn while a wave is running: wait for the wave inside the turn. A checkpoint commit made mid-wave mixes tasks' half-finished files, and `ownership-check` rejects it. `git-check.py --start-run` (model-routing) marks the run, and a hook whose first line tests `$(git rev-parse --git-path chief-run)` skips it.
+it hooks.** If the repo has a Stop hook that commits with `git add -A` (check `.claude/settings.json`, `.claude/settings.local.json` and the user settings), do not end your turn while a wave is running: wait for the wave inside the turn. A checkpoint commit made mid-wave mixes tasks' half-finished files, and `ownership-check` rejects it. `git-check.py --start-run` (model-routing) marks the run, and a hook whose first line tests `$(git rev-parse --git-path chief-run)` skips it.
 
 Dispatching a wave:
 
@@ -427,7 +423,7 @@ covers the whole-branch review, its single fix wave, and how you finish.
 | "The fix was small, skip the re-review" | Unreviewed fixes are how regressions land. Every round ends with a scoped re-review. |
 | "Reviews slow the loop down" | The loop without reviews is just unverified churn. Reviews are the loop's brakes and steering. |
 | "These tasks look unrelated, dispatch them together" | Only if the tasks' Owns lines are disjoint and none consumes what another produces. If you cannot name the files, run them serially. |
-| "The docs task is last in the plan, so it waits" | Plan order is not dependency. A task that passes the wave test and consumes nothing from the tasks it skips joins the earlier wave. |
+| "The docs task is last in the plan, so it waits" | Plan order is not dependency. The plan's layout and `plan-waves` decide the waves; a docs task the layout puts in an earlier wave runs there. |
 | "Run the full suite on this task too, just to be safe" | The final verification task runs every suite once, after every task. A per-task full run is that same run, paid once per task. |
 | "Ledger bookkeeping is overhead" | The ledger is what survives compaction. Controllers without one have re-dispatched entire completed task sequences. |
 | "The implementer spawned its own reviewer — free extra assurance" | It's a duplicate seat reviewing the same diff; the task review is the gate. A worker-spawned reviewer is a defect to flag, not rigor. |

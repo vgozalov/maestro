@@ -7,7 +7,11 @@ It never blocks a spawn over usage; some jobs need one provider's model or capab
 general-purpose), which would load every skill, MCP tool and connector into the worker. The denial
 names maestro's worker, reviewer and scout agents instead. With --require-model it also blocks a
 Claude spawn without a model (a fork excepted, which always runs on the session's model): an omitted
-model silently inherits the session's, usually the most expensive one.
+model silently inherits the session's, usually the most expensive one. With --cap-attempts it
+counts each task's implement and fix spawns, Claude and Codex alike, from the brief's run tag
+in <run>/attempts.json, and denies the one past `max_attempts` (3, or ~/.chief/settings.json):
+a task that failed that often needs the user, not another worker. After the user agrees to
+more, `chief-run.py attempts <run> --reset <task>` clears the count.
 
 Register it once per project in .claude/settings.json under "hooks" (adjust the path for a
 global install in ~/.claude/skills):
@@ -40,6 +44,9 @@ CODEX_JOB_LAUNCH = re.compile(
 )
 CODEX_MODEL_FLAG = re.compile(r"--model[ =](\S+)")
 HEAVY_AGENT_TYPES = ("", "general-purpose")
+COUNTED_ROLES = ("implement", "fix")
+RUN_TAG = re.compile(r"^\s*Run:[ \t]*(.+?)[ \t]+Task:[ \t]*(\S+)[ \t]+Role:[ \t]*(\S+)", re.MULTILINE)
+DEFAULT_MAX_ATTEMPTS = 3
 LEAN_AGENTS = "maestro:worker (build, fix, plan, git), maestro:reviewer (read-only review) or maestro:scout (research)"
 
 
@@ -118,6 +125,57 @@ def modelless_agent_reason():
             "and the agent type.")
 
 
+def max_attempts():
+    home = os.environ.get("CHIEF_HOME") or os.path.join(os.path.expanduser("~"), ".chief")
+    try:
+        with open(os.path.join(home, "settings.json"), encoding="utf-8") as handle:
+            value = json.load(handle).get("max_attempts")
+        return value if isinstance(value, int) and value > 0 else DEFAULT_MAX_ATTEMPTS
+    except (OSError, ValueError, AttributeError):
+        return DEFAULT_MAX_ATTEMPTS
+
+
+def spawn_tag(hook_input):
+    """(run dir, task, role) from the brief's run tag, or None when the spawn carries none."""
+    tool_input = hook_input.get("tool_input") or {}
+    text = tool_input.get("prompt") or tool_input.get("command") or ""
+    match = RUN_TAG.search(text)
+    if not match:
+        return None
+    run_dir = match.group(1).strip()
+    if not os.path.isabs(run_dir):
+        run_dir = os.path.join(hook_input.get("cwd") or ".", run_dir)
+    return run_dir, match.group(2), match.group(3)
+
+
+def count_attempt(hook_input, limit):
+    """Count an implement or fix spawn of a task; the reason to deny it when it is past the limit, else None."""
+    tag = spawn_tag(hook_input)
+    if not tag:
+        return None
+    run_dir, task, role = tag
+    if task in ("-", "<id>") or role not in COUNTED_ROLES or not os.path.isfile(os.path.join(run_dir, "run.json")):
+        return None
+    path = os.path.join(run_dir, "attempts.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            counts = json.load(handle)
+    except (OSError, ValueError):
+        counts = {}
+    key = f"{task}|{role}"
+    done = counts.get(key, 0) if isinstance(counts.get(key), int) else 0
+    if done >= limit:
+        return (f"Task {task} has had {done} {role} spawns in this run, the limit. Stop and ask the user how to go on: "
+                f"what failed, what you would try next. If they agree to another attempt, run "
+                f"`chief-run.py attempts <run id> --reset {task}` and spawn again.")
+    counts[key] = done + 1
+    temporary = f"{path}.{os.getpid()}.tmp"
+    with open(temporary, "w", encoding="utf-8") as handle:
+        json.dump(counts, handle, indent=1)
+    os.replace(temporary, path)
+    return None
+
+
 def deny_output(reason):
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                                    "permissionDecisionReason": reason}}
@@ -147,6 +205,11 @@ def main():
         if "--require-model" in sys.argv[1:] and modelless_agent_spawn(hook_input):
             print(json.dumps(deny_output(modelless_agent_reason())))
             return 0
+        if "--cap-attempts" in sys.argv[1:]:
+            reason = count_attempt(hook_input, max_attempts())
+            if reason:
+                print(json.dumps(deny_output(reason)))
+                return 0
         usage = load_usage_check()
         readings = usage.read_usage(CACHE_SECONDS)
         pick, why = usage.pick_provider(readings, "claude")

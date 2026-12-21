@@ -488,6 +488,36 @@ class SummaryTest(Workspace):
         self.assertIn("API-equivalent estimate", text)
 
 
+class StalledTest(unittest.TestCase):
+    NUMBERS = {"agent_check_minutes": 20, "agent_stop_minutes": 30}
+
+    def agent(self, minutes_silent, status="running", **extra):
+        return {"provider": "claude", "role": "implement", "task": "3", "agent_id": "a1", "model": "sonnet",
+                "status": status, "active": 10_000 - minutes_silent * 60, **extra}
+
+    def test_silence_past_the_check_and_stop_marks(self):
+        rows = chief.stalled_agents([self.agent(10), self.agent(25), self.agent(45, status="stopped")],
+                                    now=10_000, numbers=self.NUMBERS)
+        self.assertEqual([(row["silent_minutes"], row["action"]) for row in rows], [(45, "stop"), (25, "check")])
+
+    def test_answered_agents_the_chief_and_codex_are_left_out(self):
+        rows = chief.stalled_agents([self.agent(60, status="done"), self.agent(60, status="blocked"),
+                                     self.agent(60, role="chief"), self.agent(60, provider="chatgpt")],
+                                    now=10_000, numbers=self.NUMBERS)
+        self.assertEqual(rows, [])
+
+    def test_attempts_reset_drops_one_tasks_counts(self):
+        with tempfile.TemporaryDirectory() as run_dir:
+            Path(run_dir, "attempts.json").write_text(json.dumps({"3|implement": 3, "3|fix": 1, "4|implement": 1}))
+            self.assertEqual(chief.task_attempts(run_dir, reset="3"), {"4|implement": 1})
+            self.assertEqual(chief.task_attempts(run_dir), {"4|implement": 1})
+
+    def test_settings_file_overrides_the_numbers(self):
+        with tempfile.TemporaryDirectory() as home, unittest.mock.patch.dict(os.environ, {"CHIEF_HOME": home}):
+            Path(home, "settings.json").write_text(json.dumps({"agent_check_minutes": 5, "agent_stop_minutes": "x"}))
+            self.assertEqual(chief.settings(), {"agent_check_minutes": 5, "agent_stop_minutes": 30})
+
+
 class MoneyTest(unittest.TestCase):
     def test_fractions_of_a_cent_are_not_shown_as_zero(self):
         self.assertEqual(chief.money(0.0004), "<$0.01")

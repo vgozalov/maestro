@@ -3,6 +3,11 @@
 
 The brief is read from stdin. The full event log is kept on disk; its path is printed
 only when the job did not complete.
+
+A job is watched, not timed out: Codex writes an event for every step, so a job whose log has
+not grown for --stall-minutes (default 20) is stopped as `stalled`, and one still running after
+--max-hours (default 6) is stopped as `timed_out`. A job that keeps working runs on. Defaults
+come from ~/.chief/settings.json (`codex_stall_minutes`, `codex_max_hours`) when it sets them.
 """
 import argparse
 import json
@@ -22,6 +27,21 @@ USAGE_KEYS = {
     "reasoning_output_tokens": "reasoning",
 }
 USAGE_LIMIT_MARKERS = ["usage limit", "rate limit", "rate_limit"]
+DEFAULTS = {"codex_stall_minutes": 20, "codex_max_hours": 6}
+POLL_SECONDS = 15
+
+
+def settings():
+    """maestro's numbers: the defaults, overridden by ~/.chief/settings.json (CHIEF_HOME moves it)."""
+    home = os.environ.get("CHIEF_HOME") or os.path.join(os.path.expanduser("~"), ".chief")
+    values = dict(DEFAULTS)
+    try:
+        with open(os.path.join(home, "settings.json"), encoding="utf-8") as handle:
+            stored = json.load(handle)
+        values.update({key: stored[key] for key in DEFAULTS if isinstance(stored.get(key), (int, float))})
+    except (OSError, ValueError, AttributeError):
+        pass
+    return values
 
 
 def parse_args(argv=None):
@@ -37,6 +57,11 @@ def parse_args(argv=None):
     parser.add_argument("--cd", default=os.getcwd(), help="working root for the job")
     parser.add_argument("--resume", metavar="THREAD_ID", help="continue an earlier job's thread")
     parser.add_argument("--label", default="job", help="short name used in the log folder")
+    numbers = settings()
+    parser.add_argument("--stall-minutes", type=float, default=numbers["codex_stall_minutes"],
+                        help="stop the job when its event log has not grown for this long")
+    parser.add_argument("--max-hours", type=float, default=numbers["codex_max_hours"],
+                        help="stop the job when it is still running after this long")
     return parser.parse_args(argv)
 
 
@@ -119,7 +144,35 @@ def read_text(path):
         return handle.read().strip()
 
 
-def classify(exit_code, error):
+def watch(process, log_path, stall_seconds, max_seconds, poll=POLL_SECONDS):
+    """Wait for the job; stop it when its log stops growing or it runs too long. None, stalled or timed_out."""
+    started = last_change = time.monotonic()
+    size = -1
+    while process.poll() is None:
+        time.sleep(poll)
+        now = time.monotonic()
+        try:
+            current = os.path.getsize(log_path)
+        except OSError:
+            current = size
+        if current != size:
+            size, last_change = current, now
+        reason = ("stalled" if now - last_change >= stall_seconds
+                  else "timed_out" if now - started >= max_seconds else None)
+        if reason:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            return reason
+    return None
+
+
+def classify(exit_code, error, stopped=None):
+    if stopped:
+        return stopped
     if error and any(marker in error.lower() for marker in USAGE_LIMIT_MARKERS):
         return "rate_limited"
     if exit_code != 0 or error:
@@ -151,20 +204,31 @@ def main():
                   "usage": None, "log": log_path}
         write_record(record_file, record)
 
-    with open(log_path, "w", encoding="utf-8") as log:
-        process = subprocess.run(
+    stderr_path = os.path.join(run_dir, "stderr.txt")
+    with open(log_path, "w", encoding="utf-8") as log, open(stderr_path, "w", encoding="utf-8") as errors:
+        process = subprocess.Popen(
             build_command(args, last_message_path),
-            input=brief,
+            stdin=subprocess.PIPE,
             stdout=log,
-            stderr=subprocess.PIPE,
+            stderr=errors,
             text=True,
             cwd=args.cd,
         )
+        try:
+            process.stdin.write(brief)
+            process.stdin.close()
+        except BrokenPipeError:
+            pass
+        stopped = watch(process, log_path, args.stall_minutes * 60, args.max_hours * 3600)
 
     thread_id, usage, steps, largest_item_chars, error = summarise_events(log_path)
-    if process.returncode != 0 and not error:
-        error = "\n".join(process.stderr.strip().splitlines()[-15:]) or f"codex exited with {process.returncode}"
-    status = classify(process.returncode, error)
+    if stopped == "stalled":
+        error = f"no new Codex event for {args.stall_minutes:g} minutes; the job was stopped"
+    elif stopped == "timed_out":
+        error = f"still running after {args.max_hours:g} hours; the job was stopped"
+    elif process.returncode != 0 and not error:
+        error = "\n".join(read_text(stderr_path).strip().splitlines()[-15:]) or f"codex exited with {process.returncode}"
+    status = classify(process.returncode, error, stopped)
 
     summary = {
         "status": status,
