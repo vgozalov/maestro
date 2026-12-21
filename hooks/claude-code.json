@@ -1,5 +1,5 @@
 {
-  "description": "Maestro: once per plugin version, turn off Claude Code's own commit/PR attribution (silent SessionStart hook); during a chief run, add both accounts' usage and the routing pick to the context before every agent spawn and Codex job, and send general-purpose spawns to maestro's lean worker, reviewer and scout agents, require every agent spawn to name its model, and stop a task's fourth implement or fix spawn for the user.",
+  "description": "Maestro: once per plugin version, turn off Claude Code's own commit/PR attribution (silent SessionStart hook); during a chief run, add both accounts' usage and the routing pick to the context before every agent spawn and Codex job, and send general-purpose spawns to maestro's lean worker, reviewer and scout agents, require every agent spawn to name its model, and stop a task's fourth implement or fix spawn for the user; and keep an idle chat's prompt cache warm with a heartbeat that wakes it before the cache expires.",
   "hooks": {
     "SessionStart": [
       {
@@ -32,6 +32,29 @@
             "timeout": 75,
             "if": "Bash(*run-codex-job.py*)",
             "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/skills/model-routing/scripts/usage-before-spawn.py\" --during-chief-run --cap-attempts"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "asyncRewake": true,
+            "timeout": 90000,
+            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/cache-heartbeat.py\""
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "timeout": 5,
+            "command": "python3 -B \"${CLAUDE_PLUGIN_ROOT}/scripts/cache-heartbeat.py\" --disarm"
           }
         ]
       }
