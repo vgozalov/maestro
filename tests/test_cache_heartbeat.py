@@ -173,6 +173,20 @@ class DecideTest(unittest.TestCase):
         local = dict(prompt(T0 + 40 * U, "<local-command-stdout>x</local-command-stdout>"), isMeta=True)
         self.assertEqual(hb.decide([warm(), local], T0 + 50 * U, NUM, U, {}), "fire")
 
+    def test_slash_command_lines_without_ismeta_do_not_restart_the_idle_clock(self):
+        # the shapes Claude Code writes for /usage and for a local command's output: type user, no isMeta
+        usage_command = prompt(T0 + 45 * U, "<command-name>/usage</command-name>\n            <command-message>usage</command-message>\n"
+                                            "            <command-args></command-args>")
+        stdout = prompt(T0 + 45 * U, "<local-command-stdout>Set model to `Fable 5.2` and saved as your default</local-command-stdout>")
+        blocks = {"type": "user", "uuid": "ub", "timestamp": iso(T0 + 45 * U),
+                  "message": {"role": "user", "content": [{"type": "text", "text": "<command-args>x</command-args>"}]}}
+        for line in (usage_command, stdout, blocks, prompt(T0 + 45 * U, "<command-message>usage</command-message>")):
+            self.assertNotIn("isMeta", line)
+            self.assertEqual(hb.decide([warm(), line], T0 + 50 * U, NUM, U, {}), "fire", line)
+            self.assertEqual(hb.decide([warm(), line], T0 + 55 * U, NUM, U, {}), "stand_down", line)
+            self.assertIsNone(hb.pending_since([warm(), line]))
+        self.assertEqual(hb.pending_since([warm(), usage_command, prompt(T0 + 46 * U, "a real prompt")]), T0 + 46 * U)
+
     def test_a_prompt_answered_by_a_later_response_changes_nothing(self):
         e = [warm(), prompt(T0 + 10 * U), warm(T0 + 11 * U, mid="m2")]
         self.assertEqual(hb.decide(e, T0 + 60 * U, NUM, U, {}), "fire")  # request m2 started at T0+10

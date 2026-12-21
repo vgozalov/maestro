@@ -175,13 +175,20 @@ def tool_running(entries):
     return any(tool not in answered for tool in wanted)
 
 
+LOCAL_PREFIXES = ("<command-name>", "<command-message>", "<command-args>", "<local-command-")
+
+
 def _sent_with_next_request(entry):
     """A main-chain line that goes out with the model's next request: a typed prompt, a tool result or
-    a queued command. Local-command output (/context and the like) is shown but never sent."""
+    a queued command. The lines of a slash command (/usage) and a local command's output are written
+    as user lines too, but they send no request: a command that does gets an assistant line after it."""
     if entry.get("type") == "user":
-        content = (entry.get("message") or {}).get("content") if isinstance(entry.get("message"), dict) else None
-        local = isinstance(content, str) and content.lstrip().startswith("<local-command-")
-        return not (entry.get("isMeta") is True and local)
+        message = entry.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            first = next((block for block in content if isinstance(block, dict) and block.get("type") == "text"), None)
+            content = first.get("text") if first else None
+        return not (isinstance(content, str) and content.lstrip().startswith(LOCAL_PREFIXES))
     attachment = entry.get("attachment")
     return entry.get("type") == "attachment" and isinstance(attachment, dict) and attachment.get("type") == "queued_command"
 
