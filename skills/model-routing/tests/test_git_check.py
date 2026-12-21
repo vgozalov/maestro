@@ -140,7 +140,7 @@ class AutoCommitHookTest(RepoTestCase):
         self.settings("git add -A && git commit -m save")
         self.assertTrue(any("skip orchestrator runs" in warning for warning in self.report()["warnings"]))
 
-    SKIP_BEAT = 'm="$(git rev-parse --git-path heartbeat-beat)"; [ -n "$(find "$m" -mmin -2 2>/dev/null)" ] && exit 0'
+    SKIP_BEAT = 'd="$(dirname "$(git rev-parse --git-path heartbeat-beat)")"; [ -n "$(find "$d" -maxdepth 1 -name \'heartbeat-beat-*\' -mmin -2 2>/dev/null)" ] && exit 0'
 
     def beat_warnings(self):
         return [warning for warning in self.report()["warnings"] if "heartbeat" in warning]
@@ -172,7 +172,7 @@ class AutoCommitHookTest(RepoTestCase):
 
     def skip_status(self, age_minutes):
         """Run the documented line under sh in the repo with a marker of the given age: its exit status."""
-        marker = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "heartbeat-beat").strip())
+        marker = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "heartbeat-beat-s1").strip())
         marker.write_text("1\n")
         stamp = time.time() - age_minutes * 60
         os.utime(marker, (stamp, stamp))
@@ -184,7 +184,7 @@ class AutoCommitHookTest(RepoTestCase):
 
     def test_the_line_does_not_skip_an_old_marker_or_none(self):
         self.assertEqual(self.skip_status(3), 7)  # the hook goes on past the line
-        os.remove(self.git("rev-parse", "--path-format=absolute", "--git-path", "heartbeat-beat").strip())
+        os.remove(self.git("rev-parse", "--path-format=absolute", "--git-path", "heartbeat-beat-s1").strip())
         self.assertEqual(subprocess.run(["sh", "-c", self.SKIP_BEAT + "; exit 7"], cwd=self.repo).returncode, 7)
 
     def test_hooks_that_do_not_commit_are_ignored(self):

@@ -268,12 +268,15 @@ def load_numbers():
     return numbers
 
 
+def _safe_session_id(session_id):
+    return "".join(char if char.isalnum() or char in "-_." else "_" for char in session_id)
+
+
 def state_path(session_id):
     """<chief home>/heartbeat/<session id>.json; the chief-run import is avoided on purpose, a
     SessionEnd hook has 1.5 s in all."""
     home = os.environ.get("CHIEF_HOME") or os.path.join(os.path.expanduser("~"), ".chief")
-    safe = "".join(char if char.isalnum() or char in "-_." else "_" for char in session_id)
-    return os.path.join(home, "heartbeat", safe + ".json")
+    return os.path.join(home, "heartbeat", _safe_session_id(session_id) + ".json")
 
 
 def read_state(path):
@@ -459,12 +462,13 @@ def _clean(folder):
 
 
 def _beat_marker(hook):
-    """Where the beat's marker goes: the heartbeat-beat file in the git dir of the session's cwd (Stop
-    stdin `cwd`, else this hook's own), or None outside a work tree. Auto-save Stop hooks skip a beat
-    turn when it is fresh, as they skip chief runs (see git-check.py)."""
+    """The session's heartbeat-beat-<session_id> file in its cwd's git dir (Stop stdin `cwd`, else
+    this hook's own), or None outside a work tree. Auto-save Stop hooks skip when any session's
+    marker is fresh (see git-check.py)."""
     cwd = hook.get("cwd") if isinstance(hook.get("cwd"), str) and hook.get("cwd") else os.getcwd()
     try:
-        done = subprocess.run(["git", "-C", cwd, "rev-parse", "--is-inside-work-tree", "--git-path", "heartbeat-beat"],
+        name = "heartbeat-beat-" + _safe_session_id(hook["session_id"])
+        done = subprocess.run(["git", "-C", cwd, "rev-parse", "--is-inside-work-tree", "--git-path", name],
                               capture_output=True, text=True, timeout=1)
         inside, path = done.stdout.split("\n")[:2]
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -477,23 +481,18 @@ def _leave_marker(hook, when):
     try:
         path = _beat_marker(hook)
         if path:
-            with _Lock(path):
-                with open(path, "w", encoding="utf-8") as out:
-                    json.dump({"session_id": hook["session_id"], "beat_fired_at": when}, out)
+            with open(path, "w", encoding="utf-8") as out:
+                json.dump({"session_id": hook["session_id"], "beat_fired_at": when}, out)
     except Exception:
         pass
 
 
 def _drop_marker(hook):
-    """Remove only this session's marker, best effort and silent, serialized with writers."""
+    """Remove only this session's marker, best effort and silent."""
     try:
         path = _beat_marker(hook)
         if path:
-            with _Lock(path):
-                with open(path, encoding="utf-8") as marker:
-                    owner = json.load(marker).get("session_id")
-                if owner == hook.get("session_id"):
-                    os.remove(path)
+            os.remove(path)
     except Exception:
         pass
 

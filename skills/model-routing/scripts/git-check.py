@@ -11,12 +11,12 @@ lists only what needs action.
 
 An auto-save Stop hook skips orchestrator runs when its first line is:
   [ -e "$(git rev-parse --git-path chief-run)" ] && exit 0
-It skips a cache-heartbeat beat turn (the heartbeat leaves a short-lived marker before each beat) with
+It skips a cache-heartbeat beat turn (the heartbeat leaves a short-lived marker per session before each beat) with
 one more first line:
-  m="$(git rev-parse --git-path heartbeat-beat)"; [ -n "$(find "$m" -mmin -2 2>/dev/null)" ] && exit 0
+  d="$(dirname "$(git rev-parse --git-path heartbeat-beat)")"; [ -n "$(find "$d" -maxdepth 1 -name 'heartbeat-beat-*' -mmin -2 2>/dev/null)" ] && exit 0
 In a JSON settings "command" value, prefix the existing command with this escaped form
 (replace your-existing-command):
-  "command": "m=\"$(git rev-parse --git-path heartbeat-beat)\"; [ -n \"$(find \"$m\" -mmin -2 2>/dev/null)\" ] && exit 0 ; your-existing-command"
+  "command": "d=\"$(dirname \"$(git rev-parse --git-path heartbeat-beat)\")\"; [ -n \"$(find \"$d\" -maxdepth 1 -name 'heartbeat-beat-*' -mmin -2 2>/dev/null)\" ] && exit 0 ; your-existing-command"
 """
 import argparse
 import json
@@ -28,7 +28,7 @@ import time
 
 MARKER = "chief-run"
 BEAT_MARKER = "heartbeat-beat"
-SKIP_BEAT_LINE = 'm="$(git rev-parse --git-path heartbeat-beat)"; [ -n "$(find "$m" -mmin -2 2>/dev/null)" ] && exit 0'
+SKIP_BEAT_LINE = 'd="$(dirname "$(git rev-parse --git-path heartbeat-beat)")"; [ -n "$(find "$d" -maxdepth 1 -name \'heartbeat-beat-*\' -mmin -2 2>/dev/null)" ] && exit 0'
 BACKUP_SUFFIXES = ("-E", ".orig", ".bak", ".rej", "~")
 AUTO_SAVE_SUBJECT = re.compile(r"auto[- ]?save|checkpoint|^wip\b", re.IGNORECASE)
 MODEL_NAMES = r"(?:claude|anthropic|chatgpt|openai|codex|gpt)"

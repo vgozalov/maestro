@@ -418,18 +418,27 @@ class ParentTest(unittest.TestCase):
 class MarkerDocumentationTest(unittest.TestCase):
     def test_documented_json_command_skips_only_a_fresh_marker(self):
         for relative in ("README.md", "skills/model-routing/scripts/git-check.py"):
-            with self.subTest(document=relative):
-                text = (ROOT / relative).read_text()
-                example = re.search(r'"command": ("(?:\\.|[^"\\])*")', text)
-                self.assertIsNotNone(example, "missing JSON command example")
-                settings = json.loads('{"hooks":{"Stop":[{"hooks":[{"type":"command","command": '
-                                      + example[1] + '}]}]}}')
-                command = settings["hooks"]["Stop"][0]["hooks"][0]["command"]
-                prefix, separator, _ = command.rpartition(" ; ")
-                self.assertTrue(separator, "prefix must be separated from the existing command")
-                with tempfile.TemporaryDirectory() as repo:
-                    subprocess.run(["git", "init", "-q", repo], check=True)
-                    marker = Path(repo) / ".git" / "heartbeat-beat"
+            text = (ROOT / relative).read_text()
+            example = re.search(r'"command": ("(?:\\.|[^"\\])*")', text)
+            self.assertIsNotNone(example, "missing JSON command example")
+            command = json.loads(example[1])
+            prefix, separator, _ = command.rpartition(" ; ")
+            self.assertTrue(separator, "prefix must be separated from the existing command")
+            shell = re.search(r'(?:d|m)="\$\(.*?&& exit 0', text)[0]
+            self.assertEqual(prefix, shell)
+            for linked in (False, True):
+                with self.subTest(document=relative, linked_worktree=linked), tempfile.TemporaryDirectory() as tmp:
+                    repo = Path(tmp) / "repo"
+                    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                    if linked:
+                        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c",
+                                        "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+                        worktree = Path(tmp) / "linked"
+                        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(worktree)], check=True)
+                        repo = worktree
+                    git_path = subprocess.run(["git", "rev-parse", "--git-path", "heartbeat-beat-s1"],
+                                              cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+                    marker = repo / git_path
                     for age, expected in ((None, "saved"), (0, ""), (180, "saved")):
                         if age is not None:
                             marker.write_text("beat")
@@ -587,8 +596,8 @@ class TimerTest(unittest.TestCase):
         subprocess.run(["git", "init", "-q", path], check=True)
         return path
 
-    def beat_marker(self, repo):
-        done = subprocess.run(["git", "-C", repo, "rev-parse", "--git-path", "heartbeat-beat"], capture_output=True, text=True, check=True)
+    def beat_marker(self, repo, session="s1"):
+        done = subprocess.run(["git", "-C", repo, "rev-parse", "--git-path", "heartbeat-beat-" + session], capture_output=True, text=True, check=True)
         return os.path.join(repo, done.stdout.strip())
 
     def test_a_beat_leaves_the_marker_in_the_git_dir_with_the_beat_time(self):
@@ -652,7 +661,7 @@ class TimerTest(unittest.TestCase):
         self.put_state(beat_fired_at=time.time() - 5, off="expired")
         self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, 0.05),
                                                  session="s2", cwd=repo))[0], 2)
-        marker = Path(self.beat_marker(repo))
+        marker = Path(self.beat_marker(repo, "s2"))
         other_marker = marker.read_text()
         self.assertEqual(self.run_script(self.hook(self.idle_transcript(1, 0.05), cwd=repo)), (0, ""))
         self.assertTrue(marker.exists())
@@ -690,6 +699,40 @@ class TimerTest(unittest.TestCase):
         self.assertFalse(marker.exists())
         real_arm.terminate()
         self.finish(real_arm)
+
+    def test_two_beats_then_b_real_turn_keeps_a_protected(self):
+        unit = 0.05
+        repo = self.repo()
+        for session in ("s1", "s2"):
+            self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, unit),
+                                                      session=session, cwd=repo))[0], 2)
+        marker_a = Path(self.beat_marker(repo, "s1"))
+        marker_b = Path(self.beat_marker(repo, "s2"))
+        fired = self.state("s2")["beat_fired_at"]
+        beat_transcript = self.beat_turn_transcript(unit, time.time(), fired)
+        beat_arm = self.start(self.hook(beat_transcript, last=".", session="s2", cwd=repo), unit)
+        self.wait_for(lambda: "beat_fired_at" not in self.state("s2"))
+        beat_arm.terminate()
+        self.finish(beat_arm)
+        for session, removed, remaining in (("s2", marker_b, marker_a), ("s1", marker_a, None)):
+            transcript = self.transcript([self.typed(time.time(), "human"), warm(time.time() + 0.001)])
+            real_arm = self.start(self.hook(transcript, session=session, cwd=repo), unit)
+            self.wait_for(lambda: self.state(session).get("transcript") == transcript)
+            self.assertFalse(removed.exists())
+            if remaining is not None:
+                self.assertTrue(remaining.exists())
+                example = re.search(r'"command": ("(?:\\.|[^"\\])*")', (ROOT / "README.md").read_text())
+                prefix = json.loads(example[1]).rpartition(" ; ")[0]
+                done = subprocess.run(["sh", "-c", prefix + " ; exit 7"], cwd=repo)
+                self.assertEqual(done.returncode, 0)
+            real_arm.terminate()
+            self.finish(real_arm)
+
+    def test_marker_reuses_state_path_session_sanitization(self):
+        repo = self.repo()
+        self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, 0.05),
+                                                 session="a/b:c", cwd=repo))[0], 2)
+        self.assertTrue(Path(self.beat_marker(repo, "a_b_c")).is_file())
 
     def test_a_beat_after_an_audited_beat_logs_the_previous_usage(self):
         unit = 0.05
