@@ -11,6 +11,9 @@ lists only what needs action.
 
 An auto-save Stop hook skips orchestrator runs when its first line is:
   [ -e "$(git rev-parse --git-path chief-run)" ] && exit 0
+It skips a cache-heartbeat beat turn (the heartbeat leaves a short-lived marker before each beat) with
+one more first line:
+  m="$(git rev-parse --git-path heartbeat-beat)"; [ -n "$(find "$m" -mmin -2 2>/dev/null)" ] && exit 0
 """
 import argparse
 import json
@@ -21,6 +24,8 @@ import sys
 import time
 
 MARKER = "chief-run"
+BEAT_MARKER = "heartbeat-beat"
+SKIP_BEAT_LINE = 'm="$(git rev-parse --git-path heartbeat-beat)"; [ -n "$(find "$m" -mmin -2 2>/dev/null)" ] && exit 0'
 BACKUP_SUFFIXES = ("-E", ".orig", ".bak", ".rej", "~")
 AUTO_SAVE_SUBJECT = re.compile(r"auto[- ]?save|checkpoint|^wip\b", re.IGNORECASE)
 MODEL_NAMES = r"(?:claude|anthropic|chatgpt|openai|codex|gpt)"
@@ -149,7 +154,8 @@ def auto_commit_hooks(repo, home):
                     command = (hook or {}).get("command") or ""
                     body = hook_text(command, repo, home)
                     if COMMITS.search(body):
-                        found.append({"settings": label, "event": event, "command": command, "honors_run_marker": MARKER in body})
+                        found.append({"settings": label, "event": event, "command": command, "honors_run_marker": MARKER in body,
+                                      "honors_beat_marker": BEAT_MARKER in body})
     return found
 
 
@@ -173,6 +179,12 @@ def warnings_for(result):
             warnings.append(
                 f"auto-commit {hook['event']} hook in {hook['settings']} does not skip orchestrator runs: "
                 "ask the user to pause it for this run, or to add the run-marker line to it"
+            )
+    for hook in result["auto_commit_hooks"]:
+        if not hook["honors_beat_marker"]:
+            warnings.append(
+                f"auto-commit {hook['event']} hook in {hook['settings']} does not skip cache-heartbeat beats and "
+                f"can commit your uncommitted work during one: add this as its first line: {SKIP_BEAT_LINE}"
             )
     for entry in result["skip_worktree"]:
         if entry["differs_from_head"]:

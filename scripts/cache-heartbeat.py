@@ -458,6 +458,40 @@ def _clean(folder):
             pass
 
 
+def _beat_marker(hook):
+    """Where the beat's marker goes: the heartbeat-beat file in the git dir of the session's cwd (Stop
+    stdin `cwd`, else this hook's own), or None outside a work tree. Auto-save Stop hooks skip a beat
+    turn when it is fresh, as they skip chief runs (see git-check.py)."""
+    cwd = hook.get("cwd") if isinstance(hook.get("cwd"), str) and hook.get("cwd") else os.getcwd()
+    try:
+        done = subprocess.run(["git", "-C", cwd, "rev-parse", "--is-inside-work-tree", "--git-path", "heartbeat-beat"],
+                              capture_output=True, text=True, timeout=1)
+        inside, path = done.stdout.split("\n")[:2]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return os.path.join(cwd, path) if done.returncode == 0 and inside == "true" and path else None
+
+
+def _leave_marker(hook, when):
+    """Write the beat marker (the beat time in it). Best effort and silent: stderr is the wake text."""
+    try:
+        path = _beat_marker(hook)
+        if path:
+            with open(path, "w", encoding="utf-8") as out:
+                out.write(f"{when}\n")
+    except Exception:
+        pass
+
+
+def _drop_marker(hook):
+    try:
+        path = _beat_marker(hook)
+        if path:
+            os.remove(path)
+    except Exception:
+        pass
+
+
 def _ended_since(path, start):
     """True when the session was disarmed (a tombstone in the state file) at or after `start`."""
     ended = read_state(path).get("ended")
@@ -499,8 +533,10 @@ def _arm(hook):
     fired = old.get("beat_fired_at")
     fired = fired if isinstance(fired, (int, float)) else None
     newest = request["ts"] if request else time.time()
-    since = old["since"] if (fired is not None and isinstance(old.get("since"), (int, float))
-                             and beat_turn(entries, fired, hook.get("last_assistant_message") or "")) else newest
+    on_beat_turn = fired is not None and beat_turn(entries, fired, hook.get("last_assistant_message") or "")
+    since = old["since"] if on_beat_turn and isinstance(old.get("since"), (int, float)) else newest
+    if fired is not None and not on_beat_turn:
+        _drop_marker(hook)  # the beat turn is over; a stale marker would make auto-save hooks skip a real turn
     beats = old.get("beats") if isinstance(old.get("beats"), int) else 0
     if fired is None or _person_follows(_after(entries, fired)):
         beats = 0
@@ -521,6 +557,7 @@ def _arm(hook):
                 if _ended_since(path, start):
                     return 0
                 write_state(path, state)
+                _leave_marker(hook, time.time())
                 print(OFF_LINE.format(write=round(written / 1000), read=round(read / 1000)), file=sys.stderr)
                 _log(session_id, f"expired write={written} read={read} {where}")
                 return 2
@@ -549,6 +586,7 @@ def _arm(hook):
             current["beat_fired_at"] = time.time()
             current["beats"] = beats + 1
             write_state(path, current)
+            _leave_marker(hook, current["beat_fired_at"])
             prev = previous or {}
             print(BEAT_LINE, file=sys.stderr)
             _log(session_id, "beat prev_write={} prev_read={} {}".format(

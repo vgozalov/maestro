@@ -433,7 +433,8 @@ class TimerTest(unittest.TestCase):
             proc.communicate()
 
     def env(self, unit):
-        return dict(os.environ, CHIEF_HOME=self.home, MAESTRO_HEARTBEAT_UNIT_SECONDS=str(unit))
+        return dict(os.environ, CHIEF_HOME=self.home, MAESTRO_HEARTBEAT_UNIT_SECONDS=str(unit),
+                    GIT_CEILING_DIRECTORIES=os.path.dirname(self.tmp.name))
 
     def transcript(self, entries):
         self.count += 1
@@ -451,8 +452,11 @@ class TimerTest(unittest.TestCase):
         Path(path).write_text(hook if isinstance(hook, str) else json.dumps(hook))
         return path
 
-    def hook(self, transcript, last="done", session="s1"):
-        return {"session_id": session, "transcript_path": transcript, "last_assistant_message": last}
+    def hook(self, transcript, last="done", session="s1", cwd=None):
+        """The Stop hook's stdin; its cwd is a folder that is no git repo unless a test says otherwise, so a
+        beat never leaves a marker in the repo these tests run from."""
+        return {"session_id": session, "transcript_path": transcript, "last_assistant_message": last,
+                "cwd": cwd or self.tmp.name}
 
     def start(self, hook, unit=0.05, args=()):
         with open(self.hook_file(hook)) as stdin:
@@ -551,6 +555,82 @@ class TimerTest(unittest.TestCase):
         lines = self.audit_lines()
         self.assertEqual(len(lines), 1)
         self.assertIn(" s1 beat prev_write=- prev_read=-", lines[0])
+
+    def repo(self, name="repo"):
+        path = os.path.join(self.tmp.name, name)
+        os.makedirs(path)
+        subprocess.run(["git", "init", "-q", path], check=True)
+        return path
+
+    def beat_marker(self, repo):
+        done = subprocess.run(["git", "-C", repo, "rev-parse", "--git-path", "heartbeat-beat"], capture_output=True, text=True, check=True)
+        return os.path.join(repo, done.stdout.strip())
+
+    def test_a_beat_leaves_the_marker_in_the_git_dir_with_the_beat_time(self):
+        repo = self.repo()
+        sub = os.path.join(repo, "sub")
+        os.makedirs(sub)  # the session's cwd may be below the work tree's root
+        code, err = self.run_script(self.hook(self.idle_transcript(49.5, 0.05), cwd=sub))
+        self.assertEqual((code, err), (2, hb.BEAT_LINE + "\n"))
+        marker = self.beat_marker(repo)
+        self.assertEqual(float(Path(marker).read_text()), self.state()["beat_fired_at"])
+
+    def test_a_beat_outside_a_git_repo_leaves_no_marker(self):
+        code, err = self.run_script(self.hook(self.idle_transcript(49.5, 0.05)))
+        self.assertEqual((code, err), (2, hb.BEAT_LINE + "\n"))
+        found = [name for _, _, names in os.walk(self.tmp.name) for name in names if "heartbeat-beat" in name]
+        self.assertEqual(found, [])
+
+    def test_the_marker_is_left_without_a_cwd_in_the_hook_input_too(self):
+        repo = self.repo()
+        hook = self.hook(self.idle_transcript(49.5, 0.05))
+        del hook["cwd"]
+        with open(self.hook_file(hook)) as stdin:
+            done = subprocess.run([sys.executable, "-B", str(SCRIPT)], stdin=stdin, capture_output=True, text=True,
+                                  env=self.env(0.05), cwd=repo, timeout=20)
+        self.assertEqual((done.returncode, done.stderr), (2, hb.BEAT_LINE + "\n"))
+        self.assertTrue(os.path.isfile(self.beat_marker(repo)))
+
+    def test_a_marker_that_cannot_be_written_still_sends_the_beat(self):
+        repo = self.repo()
+        os.makedirs(self.beat_marker(repo))  # a folder where the marker file belongs
+        code, err = self.run_script(self.hook(self.idle_transcript(49.5, 0.05), cwd=repo))
+        self.assertEqual((code, err), (2, hb.BEAT_LINE + "\n"))
+        self.assertEqual(self.state()["beats"], 1)
+
+    def test_the_expired_cache_wake_leaves_the_marker_too(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 50 * unit
+        repo = self.repo()
+        transcript = self.transcript([prompt(now - 100 * unit), warm(now - 99.9 * unit), self.wake(fired + 0.5 * unit),
+                                      req(fired + 1 * unit, "m2", 1000, 90000, 90000)])
+        self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=1)
+        self.assertEqual(self.run_script(self.hook(transcript, last="ok", cwd=repo), unit)[0], 2)
+        self.assertTrue(os.path.isfile(self.beat_marker(repo)))
+
+    def test_the_marker_goes_when_a_later_turn_is_not_the_beats(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 45 * unit
+        repo = self.repo()
+        marker = self.beat_marker(repo)
+        Path(marker).write_text(str(fired))
+        transcript = self.beat_turn_transcript(unit, now, fired, [self.typed(fired + 0.8 * unit, "human")])
+        self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=1, off="expired")  # off: this arm does not beat again
+        self.assertEqual(self.run_script(self.hook(transcript, last="ok", cwd=repo), unit), (0, ""))
+        self.assertFalse(os.path.exists(marker))
+
+    def test_the_marker_stays_through_the_beat_turns_own_arm(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 45 * unit
+        repo = self.repo()
+        marker = self.beat_marker(repo)
+        Path(marker).write_text(str(fired))
+        self.put_state(since=now - 479 * unit, beat_fired_at=fired, beats=1)
+        self.run_script(self.hook(self.beat_turn_transcript(unit, now, fired), last="ok", cwd=repo), unit)
+        self.assertTrue(os.path.exists(marker))
 
     def test_a_beat_after_an_audited_beat_logs_the_previous_usage(self):
         unit = 0.05
