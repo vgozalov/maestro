@@ -10,18 +10,16 @@ wakes the idle session. A SessionEnd hook runs it with --disarm. stdout is unuse
 hook talks to Claude Code through its exit code and stderr only).
 
 Times are epoch seconds; a "unit" is one heartbeat minute (60 s live, shortened in tests with
-MAESTRO_HEARTBEAT_UNIT_SECONDS). Stdlib only.
+MAESTRO_HEARTBEAT_UNIT_SECONDS). Stdlib only; the --disarm path (a SessionEnd hook with 1.5 s in
+all) loads nothing but the modules above, the rest is imported where the arm path needs it.
 """
-import importlib.util
+import fcntl
 import json
-import math
 import os
 import signal
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
-from pathlib import Path
 
 TTL_UNITS = 60
 STAND_DOWN_UNITS = 55
@@ -33,6 +31,7 @@ OFF_LINE = ("maestro heartbeat: off for this session, the cache had expired befo
 
 def unit_seconds():
     """Seconds in one heartbeat minute; the env var shortens it for tests."""
+    import math
     try:
         value = float(os.environ.get("MAESTRO_HEARTBEAT_UNIT_SECONDS", ""))
     except ValueError:
@@ -42,6 +41,7 @@ def unit_seconds():
 
 def parse_time(text):
     """An ISO timestamp as Claude Code writes it (...Z) to epoch seconds, or None."""
+    from datetime import datetime
     if not isinstance(text, str):
         return None
     try:
@@ -223,6 +223,8 @@ def decide(entries, now, numbers, unit, state):
 def load_numbers():
     """The heartbeat numbers from maestro's settings (defaults in chief-run.py, one source), clamped
     to what works: an idle time under 5 would beat back to back, 55 or more never beats."""
+    import importlib.util
+    from pathlib import Path
     path = Path(__file__).resolve().parent.parent / "skills" / "chief" / "scripts" / "chief-run.py"
     spec = importlib.util.spec_from_file_location("chief_run", path)
     module = importlib.util.module_from_spec(spec)
@@ -252,13 +254,11 @@ def read_state(path):
 
 
 def write_state(path, state):
-    """Whole file or nothing: a timer and a disarm may touch it at the same time."""
-    import tempfile
-    folder = os.path.dirname(path)
-    os.makedirs(folder, exist_ok=True)
-    handle, temp = tempfile.mkstemp(dir=folder, prefix=".tmp-")
+    """Whole file or nothing: readers never see half a state."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temp = f"{path}.{os.getpid()}.tmp"
     try:
-        with os.fdopen(handle, "w", encoding="utf-8") as out:
+        with open(temp, "w", encoding="utf-8") as out:
             json.dump(state, out)
         os.replace(temp, path)
     except BaseException:
@@ -267,6 +267,23 @@ def write_state(path, state):
         except OSError:
             pass
         raise
+
+
+class _Lock:
+    """An exclusive lock on the session (a lock file beside its state), held while a timer decides
+    to beat and writes its state, and while a disarm ends the session, so the two cannot interleave."""
+
+    def __init__(self, path):
+        self.path = path[:-len(".json")] + ".lock" if path.endswith(".json") else path + ".lock"
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *_):
+        os.close(self.fd)
 
 
 def _ps(pid, fields):
@@ -344,6 +361,7 @@ def beat_turn(entries, beat_fired_at, last_message):
 def _log(session_id, text):
     folder = os.path.dirname(state_path(session_id))
     os.makedirs(folder, exist_ok=True)
+    from datetime import datetime, timezone
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     with open(os.path.join(folder, "audit.log"), "a", encoding="utf-8") as handle:
         handle.write(f"{stamp} {session_id} {text}\n")
@@ -365,13 +383,22 @@ def _clean(folder):
             pass
 
 
+def _ended_since(path, start):
+    """True when the session was disarmed (a tombstone in the state file) at or after `start`."""
+    ended = read_state(path).get("ended")
+    return isinstance(ended, (int, float)) and not isinstance(ended, bool) and ended >= start
+
+
 def arm(hook):
     """The Stop hook's timer: runs until it is due to beat (exit 2, the beat line on stderr) or has
     no reason left to stay (exit 0). A newer timer for the same session takes over the state file
-    and this one leaves."""
+    and this one leaves. A disarm that comes after this timer started (even before it wrote any
+    state) leaves a tombstone, and the timer leaves too; a Stop after the disarm starts later and arms."""
+    start = time.time()
     session_id, transcript = hook.get("session_id"), hook.get("transcript_path")
     if not (isinstance(session_id, str) and session_id and isinstance(transcript, str) and transcript):
         return 0
+    import math
     unit = unit_seconds()
     time.sleep(unit / 30)  # the transcript's last lines are still being written when Stop fires
     path = state_path(session_id)
@@ -402,11 +429,17 @@ def arm(hook):
         if verdict == "expired":
             written, read = usage.get("cache_creation_input_tokens") or 0, usage.get("cache_read_input_tokens") or 0
             state["off"] = "expired"
-            write_state(path, state)
-            _log(session_id, f"expired write={written} read={read}")
-            print(OFF_LINE.format(write=round(written / 1000), read=round(read / 1000)), file=sys.stderr)
-            return 2
-    write_state(path, state)
+            with _Lock(path):
+                if _ended_since(path, start):
+                    return 0
+                write_state(path, state)
+                _log(session_id, f"expired write={written} read={read}")
+                print(OFF_LINE.format(write=round(written / 1000), read=round(read / 1000)), file=sys.stderr)
+                return 2
+    with _Lock(path):
+        if _ended_since(path, start):
+            return 0
+        write_state(path, state)
     while True:
         if read_state(path).get("pid") != os.getpid() or parent_gone(chosen):
             return 0
@@ -416,33 +449,33 @@ def arm(hook):
             continue
         if verdict != "fire":
             return 0
-        current = read_state(path)
-        if current.get("pid") != os.getpid():
-            return 0
-        current["beat_fired_at"] = time.time()
-        current["beats"] = beats + 1
-        write_state(path, current)
-        prev = previous or {}
-        _log(session_id, "beat prev_write={} prev_read={}".format(
-            prev.get("cache_creation_input_tokens", 0) if previous else "-",
-            prev.get("cache_read_input_tokens", 0) if previous else "-"))
-        print(BEAT_LINE, file=sys.stderr)
-        return 2
+        with _Lock(path):  # a disarm or a newer timer may have taken the state since the loop's check
+            current = read_state(path)
+            if current.get("pid") != os.getpid():
+                return 0
+            current["beat_fired_at"] = time.time()
+            current["beats"] = beats + 1
+            write_state(path, current)
+            prev = previous or {}
+            _log(session_id, "beat prev_write={} prev_read={}".format(
+                prev.get("cache_creation_input_tokens", 0) if previous else "-",
+                prev.get("cache_read_input_tokens", 0) if previous else "-"))
+            print(BEAT_LINE, file=sys.stderr)
+            return 2
 
 
 def disarm(hook):
-    """The SessionEnd hook: delete the session's state, which alone stops a timer that is about to
-    beat, and stop the timer. Only json, os, signal, subprocess and sys: the hook has 1.5 s in all."""
+    """The SessionEnd hook: replace the session's state with a tombstone (the time it ended), which
+    stops a timer about to beat and one that has not written its state yet, then stop the recorded
+    timer. Only json, os, signal, subprocess, sys, fcntl and time: the hook has 1.5 s in all."""
     try:
         session_id = hook.get("session_id")
         if not (isinstance(session_id, str) and session_id):
             return 0
         path = state_path(session_id)
-        pid = read_state(path).get("pid")
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+        with _Lock(path):
+            pid = read_state(path).get("pid")
+            write_state(path, {"ended": time.time()})
         if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid != os.getpid():
             os.kill(pid, 0)
             if "cache-heartbeat.py" in _ps(pid, "command="):

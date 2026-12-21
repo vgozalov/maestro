@@ -1,6 +1,7 @@
 """Tests for scripts/cache-heartbeat.py, the decision rules of the cache heartbeat. Every case builds
 fake transcript lines; time is plain numbers (T0 plus a number of units), nothing waits."""
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -448,7 +449,7 @@ class TimerTest(unittest.TestCase):
         disarm = self.start({"session_id": "s1"}, unit, ["--disarm"])
         self.assertEqual(self.finish(disarm), (0, ""))
         self.assertLess(time.time() - began, 1.5)
-        self.assertFalse(os.path.exists(self.state_file()))
+        self.assertEqual(list(self.state()), ["ended"])  # a tombstone: the timer's state is gone
         self.assertEqual(self.finish(timer), (0, ""))
         self.assertEqual(self.audit_lines(), [])
 
@@ -462,8 +463,88 @@ class TimerTest(unittest.TestCase):
         self.procs.append(bystander)
         self.put_state(pid=bystander.pid)
         self.assertEqual(self.run_script({"session_id": "s1"}, args=["--disarm"]), (0, ""))
-        self.assertFalse(os.path.exists(self.state_file()))
+        self.assertEqual(list(self.state()), ["ended"])
         self.assertIsNone(bystander.poll())
+
+    def lock(self):
+        """Hold the session's lock the way a disarm or a firing timer does; close the fd to let go."""
+        fd = os.open(os.path.join(self.home, "heartbeat", "s1.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(lambda: os.path.exists(f"/dev/fd/{fd}") and os.close(fd))
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+
+    def tombstone(self):
+        Path(self.state_file()).write_text(json.dumps({"ended": time.time()}))
+
+    def test_disarm_during_the_settle_wait_stops_a_timer_that_has_no_state_yet(self):
+        unit = 90  # the timer settles for 3 s before it writes anything; its beat would be due at once
+        timer = self.start(self.hook(self.idle_transcript(51, unit)), unit)
+        time.sleep(0.8)
+        self.assertEqual(self.run_script({"session_id": "s1"}, unit, ["--disarm"]), (0, ""))
+        self.assertEqual(self.finish(timer), (0, ""))
+        self.assertEqual(list(self.state()), ["ended"])
+
+    def test_a_disarm_before_the_expired_audit_wake_stops_it(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 50 * unit
+        transcript = self.transcript([prompt(now - 100 * unit), warm(now - 99.9 * unit), self.wake(fired + 0.5 * unit),
+                                      req(fired + 1 * unit, "m2", 1000, 90000, 90000)])
+        self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=1)
+        fd = self.lock()
+        timer = self.start(self.hook(transcript, last="ok"), unit)
+        time.sleep(0.6)
+        self.assertIsNone(timer.poll())  # it has read the old state, found the beat expired, and waits for the lock
+        self.tombstone()
+        os.close(fd)
+        self.assertEqual(self.finish(timer), (0, ""))
+        self.assertEqual(self.audit_lines(), [])
+
+    def test_a_stop_after_a_disarm_arms_again(self):
+        self.assertEqual(self.run_script({"session_id": "s1"}, args=["--disarm"]), (0, ""))
+        self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, 0.05))), (2, hb.BEAT_LINE + "\n"))
+
+    def test_disarm_waits_for_the_lock(self):
+        fd = self.lock()
+        disarm = self.start({"session_id": "s1"}, args=["--disarm"])
+        time.sleep(0.5)
+        self.assertIsNone(disarm.poll())
+        self.assertFalse(os.path.exists(self.state_file()))
+        os.close(fd)
+        self.assertEqual(self.finish(disarm), (0, ""))
+        self.assertEqual(list(self.state()), ["ended"])
+
+    def test_a_timer_checks_for_a_disarm_under_the_lock_before_its_first_write(self):
+        fd = self.lock()
+        timer = self.start(self.hook(self.idle_transcript(49.5, 0.05)))
+        time.sleep(0.6)
+        self.assertIsNone(timer.poll())  # held back at its first write
+        self.assertFalse(os.path.exists(self.state_file()))
+        self.tombstone()  # what a disarm leaves
+        os.close(fd)
+        self.assertEqual(self.finish(timer), (0, ""))
+
+    def test_the_beat_is_decided_under_the_lock(self):
+        unit = 0.1
+        timer = self.start(self.hook(self.idle_transcript(40, unit)), unit)  # due about 1 s after the transcript
+        self.wait_for(lambda: os.path.exists(self.state_file()))
+        fd = self.lock()
+        time.sleep(1.8)
+        self.assertIsNone(timer.poll())  # due, and waiting for the lock
+        self.tombstone()
+        os.close(fd)
+        self.assertEqual(self.finish(timer), (0, ""))
+        self.assertEqual(self.audit_lines(), [])
+
+    def test_disarm_loads_only_what_it_needs(self):
+        hook = self.hook_file({"session_id": "never"})
+        code = (f"import sys\nsys.stdin = open({hook!r})\nsys.argv = ['x', '--disarm']\n"
+                f"try:\n    exec(compile(open({str(SCRIPT)!r}).read(), 'script', 'exec'), {{'__name__': '__main__'}})\n"
+                "except SystemExit:\n    pass\n"
+                "print(sorted({'datetime', 'pathlib', 'importlib.util', 'tempfile'} & set(sys.modules)))\n")
+        done = subprocess.run([sys.executable, "-B", "-I", "-S", "-c", code], capture_output=True, text=True,
+                              env=self.env(0.05), timeout=20)
+        self.assertEqual(done.stdout.strip(), "[]", done.stderr)
 
     def test_exits_when_parent_is_gone(self):
         probe = os.path.join(self.tmp.name, "probe")
@@ -605,7 +686,7 @@ class TimerTest(unittest.TestCase):
             os.utime(os.path.join(folder, name), (long_ago, long_ago))
         small = self.transcript([prompt(time.time() - 60), warm(time.time() - 59, read=100)])  # too small to arm
         self.assertEqual(self.run_script(self.hook(small)), (0, ""))
-        self.assertEqual(sorted(os.listdir(folder)), ["audit.log", "fresh.json", "s1.json"])
+        self.assertEqual(sorted(os.listdir(folder)), ["audit.log", "fresh.json", "s1.json", "s1.lock"])
 
     def test_the_numbers_are_loaded_once_per_timer(self):
         unit = 0.02
