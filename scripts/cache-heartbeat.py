@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """maestro's cache heartbeat: keeps the main chat's 1-hour prompt cache warm while it sits idle.
 
-This file holds the pure core, the transcript reading and the decision rules. Given the session
-transcript, the current time and maestro's heartbeat numbers, decide() says whether to beat now,
-keep waiting, or stop for good; audit() checks afterwards that a beat found the cache warm.
-The plugin's Stop and SessionEnd hooks run this script; stdout is unused (an asyncRewake hook
-talks to Claude Code through its exit code and stderr only).
+The core is the transcript reading and the decision rules. Given the session transcript, the
+current time and maestro's heartbeat numbers, decide() says whether to beat now, keep waiting, or
+stop for good; audit() checks afterwards that a beat found the cache warm.
+The plugin's Stop hook (asyncRewake) runs this script at the end of every turn: it becomes the
+session's timer, and when the chat has idled long enough it exits 2 with one stderr line, which
+wakes the idle session. A SessionEnd hook runs it with --disarm. stdout is unused (an asyncRewake
+hook talks to Claude Code through its exit code and stderr only).
 
 Times are epoch seconds; a "unit" is one heartbeat minute (60 s live, shortened in tests with
 MAESTRO_HEARTBEAT_UNIT_SECONDS). Stdlib only.
@@ -14,7 +16,11 @@ import importlib.util
 import json
 import math
 import os
-from datetime import datetime
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 TTL_UNITS = 60
@@ -71,16 +77,22 @@ def _line_time(entry):
     return parse_time(entry.get("timestamp")) if isinstance(entry, dict) else None
 
 
-def _request_at(entries, last):
+def _first_lines(entries):
+    """Index of the first line of every message id: a streamed response is written as several lines."""
+    first = {}
+    for index, entry in enumerate(entries):
+        if is_request(entry) and entry["message"].get("id") is not None:
+            first.setdefault(entry["message"]["id"], index)
+    return first
+
+
+def _request_at(entries, last, firsts=None):
     """The request whose last written line is entries[last], with its start time."""
     entry = entries[last]
     message = entry["message"]
     first = last
     if message.get("id") is not None:
-        for index, other in enumerate(entries[:last]):
-            if is_request(other) and other["message"].get("id") == message["id"]:
-                first = index
-                break
+        first = (firsts if firsts is not None else _first_lines(entries)).get(message["id"], last)
     ts = _line_time(entries[first - 1]) if first > 0 else None
     if ts is None:
         ts = _line_time(entries[first])
@@ -98,7 +110,8 @@ def _requests(entries):
         if key not in last_of:
             order.append(key)
         last_of[key] = index
-    found = [_request_at(entries, last_of[key]) for key in order]
+    firsts = _first_lines(entries)
+    found = [_request_at(entries, last_of[key], firsts) for key in order]
     return [request for request in found if request["ts"] is not None]
 
 
@@ -219,3 +232,239 @@ def load_numbers():
     numbers["heartbeat_max_hours"] = min(24, max(0.5, numbers["heartbeat_max_hours"]))
     numbers["heartbeat_min_context_tokens"] = max(0, numbers["heartbeat_min_context_tokens"])
     return numbers
+
+
+def state_path(session_id):
+    """<chief home>/heartbeat/<session id>.json; the chief-run import is avoided on purpose, a
+    SessionEnd hook has 1.5 s in all."""
+    home = os.environ.get("CHIEF_HOME") or os.path.join(os.path.expanduser("~"), ".chief")
+    safe = "".join(char if char.isalnum() or char in "-_." else "_" for char in session_id)
+    return os.path.join(home, "heartbeat", safe + ".json")
+
+
+def read_state(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            state = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def write_state(path, state):
+    """Whole file or nothing: a timer and a disarm may touch it at the same time."""
+    import tempfile
+    folder = os.path.dirname(path)
+    os.makedirs(folder, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=folder, prefix=".tmp-")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            json.dump(state, out)
+        os.replace(temp, path)
+    except BaseException:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+        raise
+
+
+def _ps(pid, fields):
+    try:
+        done = subprocess.run(["ps", "-o", fields, "-p", str(pid)], capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip()
+
+
+def claude_pid(start=None):
+    """The process that runs this hook, i.e. Claude Code: walk up from the parent (or `start`) past
+    shell wrappers, at most 3 hops. Returns its pid and the chain [[pid, command], ...] for the log.
+    If all 3 hops are shells, the third one's parent is taken."""
+    pid = os.getppid() if start is None else start
+    chain = []
+    for _ in range(3):
+        fields = _ps(pid, "ppid=,comm=").split(None, 1)
+        chain.append([pid, _ps(pid, "command=")])
+        name = os.path.basename(fields[1].strip()).lstrip("-") if len(fields) > 1 else ""
+        if name not in SHELLS:
+            return pid, chain
+        try:
+            pid = int(fields[0])
+        except ValueError:
+            return pid, chain
+    return pid, chain
+
+
+def parent_gone(pid):
+    """True only when Claude Code is certainly gone: no such process, or this timer was adopted by init."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:  # PermissionError: it exists, it is just not ours to signal
+        pass
+    return os.getppid() == 1
+
+
+WAKE_KINDS = ("human", "task-notification")
+
+
+def _has_beat_line(value):
+    if isinstance(value, str):
+        return value.startswith(BEAT_LINE)
+    if isinstance(value, dict):
+        return any(_has_beat_line(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_beat_line(item) for item in value)
+    return False
+
+
+def _after(entries, when):
+    return [entry for entry in entries if (_line_time(entry) or 0) > when]
+
+
+def _person_follows(entries):
+    """A typed message or a finished background task: the user is (still) there."""
+    return any(entry.get("type") == "user" and isinstance(entry.get("origin"), dict)
+               and entry["origin"].get("kind") in WAKE_KINDS for entry in entries)
+
+
+def beat_turn(entries, beat_fired_at, last_message):
+    """Was the turn that just ended the beat's own? True when the beat's wake line is in the
+    transcript after the beat and nobody typed or finished a task since; only when the transcript
+    shows no wake line at all does a bare "." as the last reply stand for it."""
+    after = _after(entries, beat_fired_at)
+    for index, entry in enumerate(after):
+        if _has_beat_line(entry):
+            return not _person_follows(after[index + 1:])
+    return (last_message or "").strip() == "."
+
+
+def _log(session_id, text):
+    folder = os.path.dirname(state_path(session_id))
+    os.makedirs(folder, exist_ok=True)
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    with open(os.path.join(folder, "audit.log"), "a", encoding="utf-8") as handle:
+        handle.write(f"{stamp} {session_id} {text}\n")
+
+
+def _clean(folder):
+    """Drop state files of sessions that ended without a disarm (the audit log stays)."""
+    limit = time.time() - 48 * 3600
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            if name != "audit.log" and os.path.isfile(path) and os.path.getmtime(path) < limit:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def arm(hook):
+    """The Stop hook's timer: runs until it is due to beat (exit 2, the beat line on stderr) or has
+    no reason left to stay (exit 0). A newer timer for the same session takes over the state file
+    and this one leaves."""
+    session_id, transcript = hook.get("session_id"), hook.get("transcript_path")
+    if not (isinstance(session_id, str) and session_id and isinstance(transcript, str) and transcript):
+        return 0
+    unit = unit_seconds()
+    time.sleep(unit / 30)  # the transcript's last lines are still being written when Stop fires
+    path = state_path(session_id)
+    _clean(os.path.dirname(path))
+    numbers = load_numbers()
+    if not numbers.get("heartbeat"):
+        return 0
+    old = read_state(path)
+    entries = read_entries(transcript)
+    request = newest_request(entries)
+    fired = old.get("beat_fired_at")
+    fired = fired if isinstance(fired, (int, float)) else None
+    newest = request["ts"] if request else time.time()
+    since = old["since"] if (fired is not None and isinstance(old.get("since"), (int, float))
+                             and beat_turn(entries, fired, hook.get("last_assistant_message") or "")) else newest
+    beats = old.get("beats") if isinstance(old.get("beats"), int) else 0
+    if fired is None or _person_follows(_after(entries, fired)):
+        beats = 0
+    if beats >= math.ceil(numbers["heartbeat_max_hours"] * 60 / numbers["heartbeat_idle_minutes"]) + 1:
+        return 0
+    chosen, chain = claude_pid()
+    state = {"pid": os.getpid(), "claude_pid": chosen, "chain": chain, "since": since, "off": old.get("off"),
+             "beats": beats, "transcript": transcript, "background_tasks": hook.get("background_tasks")}
+    previous = None
+    if fired is not None:
+        verdict, usage = audit(entries, fired)
+        previous = usage
+        if verdict == "expired":
+            written, read = usage.get("cache_creation_input_tokens") or 0, usage.get("cache_read_input_tokens") or 0
+            state["off"] = "expired"
+            write_state(path, state)
+            _log(session_id, f"expired write={written} read={read}")
+            print(OFF_LINE.format(write=round(written / 1000), read=round(read / 1000)), file=sys.stderr)
+            return 2
+    write_state(path, state)
+    while True:
+        if read_state(path).get("pid") != os.getpid() or parent_gone(chosen):
+            return 0
+        verdict = decide(read_entries(transcript), time.time(), numbers, unit, state)
+        if verdict in ("wait", "busy"):
+            time.sleep(unit / 2)
+            continue
+        if verdict != "fire":
+            return 0
+        current = read_state(path)
+        if current.get("pid") != os.getpid():
+            return 0
+        current["beat_fired_at"] = time.time()
+        current["beats"] = beats + 1
+        write_state(path, current)
+        prev = previous or {}
+        _log(session_id, "beat prev_write={} prev_read={}".format(
+            prev.get("cache_creation_input_tokens", 0) if previous else "-",
+            prev.get("cache_read_input_tokens", 0) if previous else "-"))
+        print(BEAT_LINE, file=sys.stderr)
+        return 2
+
+
+def disarm(hook):
+    """The SessionEnd hook: delete the session's state, which alone stops a timer that is about to
+    beat, and stop the timer. Only json, os, signal, subprocess and sys: the hook has 1.5 s in all."""
+    try:
+        session_id = hook.get("session_id")
+        if not (isinstance(session_id, str) and session_id):
+            return 0
+        path = state_path(session_id)
+        pid = read_state(path).get("pid")
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid != os.getpid():
+            os.kill(pid, 0)
+            if "cache-heartbeat.py" in _ps(pid, "command="):
+                os.kill(pid, signal.SIGTERM)
+    except Exception:  # a hook that fails must not trouble the session ending
+        pass
+    return 0
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        hook = json.load(sys.stdin)
+    except ValueError:
+        hook = {}
+    if not isinstance(hook, dict):
+        hook = {}
+    if "--disarm" in argv:
+        return disarm(hook)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a disarm asks the timer to leave
+    return arm(hook)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

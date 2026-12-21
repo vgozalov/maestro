@@ -1,9 +1,14 @@
 """Tests for scripts/cache-heartbeat.py, the decision rules of the cache heartbeat. Every case builds
 fake transcript lines; time is plain numbers (T0 plus a number of units), nothing waits."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from datetime import datetime, timezone
@@ -223,6 +228,397 @@ class ConstantsTest(unittest.TestCase):
         self.assertEqual(hb.OFF_LINE.format(write=90, read=1),
                          "maestro heartbeat: off for this session, the cache had expired before the beat (wrote 90k, read 1k). "
                          "Reply with exactly this line and nothing else: maestro heartbeat is off for this session because the cache had expired.")
+
+
+class LinearTest(unittest.TestCase):
+    def test_requests_are_found_in_one_pass_per_message_id(self):
+        entries = [req(T0 + n, f"m{n}", 70000, 10, 10) for n in range(400)]
+        calls = []
+        real = hb.is_request
+
+        def counting(entry):
+            calls.append(1)
+            return real(entry)
+
+        with unittest.mock.patch.object(hb, "is_request", counting):
+            found = hb._requests(entries)
+        self.assertEqual([r["id"] for r in found], [f"m{n}" for n in range(400)])
+        self.assertLess(len(calls), 5 * len(entries))  # a scan per request would be 80000
+
+    def test_a_streamed_response_still_starts_at_the_line_before_its_first_line(self):
+        entries = [prompt(T0), warm(T0 + 1 * U, mid="m1"), warm(T0 + 2 * U, mid="m1"), prompt(T0 + 3 * U),
+                   warm(T0 + 4 * U, mid="m2"), warm(T0 + 5 * U, mid="m2")]
+        self.assertEqual([r["ts"] for r in hb._requests(entries)], [T0, T0 + 3 * U])
+
+
+class StateTest(unittest.TestCase):
+    def test_state_round_trips_and_a_damaged_file_reads_as_empty(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "sub", "s.json")
+            self.assertEqual(hb.read_state(path), {})
+            hb.write_state(path, {"pid": 5, "since": 1.5})
+            self.assertEqual(hb.read_state(path), {"pid": 5, "since": 1.5})
+            self.assertEqual(os.listdir(os.path.dirname(path)), ["s.json"])  # no temp file left behind
+            Path(path).write_text("{not json")
+            self.assertEqual(hb.read_state(path), {})
+
+    def test_state_path_follows_chief_home(self):
+        with unittest.mock.patch.dict(os.environ, {"CHIEF_HOME": "/x/home"}):
+            self.assertEqual(hb.state_path("abc-1"), "/x/home/heartbeat/abc-1.json")
+            self.assertEqual(os.path.dirname(hb.state_path("../../evil")), "/x/home/heartbeat")
+
+
+class BeatTurnTest(unittest.TestCase):
+    def wake(self, ts, text=None):
+        return {"type": "user", "uuid": f"u{next(_uuid)}", "timestamp": iso(ts),
+                "message": {"role": "user", "content": [{"type": "text", "text": text or hb.BEAT_LINE}]}}
+
+    def origin(self, entry, kind):
+        return dict(entry, origin={"kind": kind})
+
+    def test_the_wake_entry_is_found_anywhere_in_the_entry(self):
+        nested = {"type": "attachment", "timestamp": iso(T0 + 1 * U), "attachment": {"items": [{"prompt": hb.BEAT_LINE + " (x)"}]}}
+        self.assertTrue(hb.beat_turn([nested], T0, "ok"))
+        self.assertTrue(hb.beat_turn([self.wake(T0 + 1 * U)], T0, "ok"))
+
+    def test_a_wake_before_the_beat_does_not_count(self):
+        self.assertFalse(hb.beat_turn([self.wake(T0 - 1 * U)], T0, "ok"))
+
+    def test_a_typed_or_task_message_after_the_wake_ends_the_beat_turn(self):
+        wake = self.wake(T0 + 1 * U)
+        for kind in ("human", "task-notification"):
+            later = self.origin(prompt(T0 + 2 * U), kind)
+            self.assertFalse(hb.beat_turn([wake, later], T0, "."), kind)
+        self.assertTrue(hb.beat_turn([wake, self.origin(prompt(T0 + 2 * U), "peer")], T0, "ok"))
+        self.assertTrue(hb.beat_turn([self.origin(prompt(T0 + 0.5 * U), "human"), wake], T0, "ok"))  # before the wake
+
+    def test_the_dot_reply_counts_only_when_there_is_no_wake_entry(self):
+        self.assertTrue(hb.beat_turn([prompt(T0 + 1 * U)], T0, " .\n"))
+        self.assertFalse(hb.beat_turn([prompt(T0 + 1 * U)], T0, "ok"))
+
+
+class ParentTest(unittest.TestCase):
+    def test_permission_error_means_alive(self):
+        with unittest.mock.patch.object(os, "kill", side_effect=PermissionError), unittest.mock.patch.object(os, "getppid", return_value=100):
+            self.assertFalse(hb.parent_gone(1))
+
+    def test_a_missing_process_or_a_reparented_timer_means_gone(self):
+        with unittest.mock.patch.object(os, "kill", side_effect=ProcessLookupError), unittest.mock.patch.object(os, "getppid", return_value=100):
+            self.assertTrue(hb.parent_gone(12345))
+        with unittest.mock.patch.object(os, "kill", return_value=None), unittest.mock.patch.object(os, "getppid", return_value=1):
+            self.assertTrue(hb.parent_gone(12345))
+        with unittest.mock.patch.object(os, "kill", return_value=None), unittest.mock.patch.object(os, "getppid", return_value=100):
+            self.assertFalse(hb.parent_gone(12345))
+
+    def test_claude_pid_walks_up_from_the_given_start(self):
+        pid, chain = hb.claude_pid(os.getpid())
+        self.assertEqual(pid, os.getpid())  # the test runner is no shell
+        self.assertEqual(chain[0][0], os.getpid())
+        self.assertIn("python", chain[0][1].lower())
+
+
+class TimerTest(unittest.TestCase):
+    """Runs the script as Claude Code's hooks do. A unit is 0.05 s unless a test needs more room."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = os.path.join(self.tmp.name, "chief")
+        os.makedirs(os.path.join(self.home, "heartbeat"))
+        self.procs = []
+        self.addCleanup(self.reap)
+        self.count = 0
+
+    def reap(self):
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate()
+
+    def env(self, unit):
+        return dict(os.environ, CHIEF_HOME=self.home, MAESTRO_HEARTBEAT_UNIT_SECONDS=str(unit))
+
+    def transcript(self, entries):
+        self.count += 1
+        path = os.path.join(self.tmp.name, f"t{self.count}.jsonl")
+        Path(path).write_text("\n".join(json.dumps(entry) for entry in entries))
+        return path
+
+    def idle_transcript(self, idle, unit):
+        start = time.time() - idle * unit
+        return self.transcript([prompt(start), warm(start + 0.001)])
+
+    def hook_file(self, hook):
+        self.count += 1
+        path = os.path.join(self.tmp.name, f"hook{self.count}.json")
+        Path(path).write_text(hook if isinstance(hook, str) else json.dumps(hook))
+        return path
+
+    def hook(self, transcript, last="done", session="s1"):
+        return {"session_id": session, "transcript_path": transcript, "last_assistant_message": last}
+
+    def start(self, hook, unit=0.05, args=()):
+        with open(self.hook_file(hook)) as stdin:
+            proc = subprocess.Popen([sys.executable, "-B", str(SCRIPT), *args], stdin=stdin, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, env=self.env(unit))
+        self.procs.append(proc)
+        return proc
+
+    def finish(self, proc, timeout=20):
+        out, err = proc.communicate(timeout=timeout)
+        self.assertEqual(out, "")  # stdout is never used
+        return proc.returncode, err
+
+    def run_script(self, hook, unit=0.05, args=()):
+        return self.finish(self.start(hook, unit, args))
+
+    def state_file(self, session="s1"):
+        return os.path.join(self.home, "heartbeat", f"{session}.json")
+
+    def state(self, session="s1"):
+        return json.loads(Path(self.state_file(session)).read_text())
+
+    def put_state(self, **fields):
+        Path(self.state_file()).write_text(json.dumps(fields))
+
+    def wait_for(self, check, seconds=10):
+        end = time.time() + seconds
+        while time.time() < end:
+            value = check()
+            if value:
+                return value
+            time.sleep(0.02)
+        self.fail("timed out waiting")
+
+    def audit_lines(self):
+        path = os.path.join(self.home, "heartbeat", "audit.log")
+        return Path(path).read_text().splitlines() if os.path.exists(path) else []
+
+    def wake(self, ts, kind=None, content=None):
+        entry = {"type": "user", "uuid": f"u{next(_uuid)}", "timestamp": iso(ts),
+                 "message": {"role": "user", "content": content or hb.BEAT_LINE}}
+        if kind:
+            entry["origin"] = {"kind": kind}
+        return entry
+
+    def typed(self, ts, kind):
+        return dict(prompt(ts), origin={"kind": kind})
+
+    def test_beats_after_idle_with_exact_line(self):
+        unit = 0.05
+        transcript = self.idle_transcript(49.5, unit)
+        code, err = self.run_script(self.hook(transcript))
+        self.assertEqual((code, err), (2, hb.BEAT_LINE + "\n"))
+        state = self.state()
+        self.assertIn("beat_fired_at", state)
+        self.assertEqual(state["beats"], 1)
+        self.assertEqual(state["transcript"], transcript)
+
+    def test_each_beat_writes_a_log_line(self):
+        self.run_script(self.hook(self.idle_transcript(49.5, 0.05)))
+        lines = self.audit_lines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn(" s1 beat prev_write=- prev_read=-", lines[0])
+
+    def test_a_beat_after_an_audited_beat_logs_the_previous_usage(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 100 * unit
+        entries = [prompt(now - 150 * unit), warm(now - 149.9 * unit), self.wake(fired + 0.5 * unit),
+                   req(fired + 1 * unit, "m2", 90000, 123, 123), prompt(now - 49.5 * unit), warm(now - 49.4 * unit, mid="m3")]
+        self.put_state(beat_fired_at=fired, since=now - 150 * unit, beats=1)
+        self.assertEqual(self.run_script(self.hook(self.transcript(entries), last="."))[0], 2)
+        self.assertIn(" s1 beat prev_write=123 prev_read=90000", self.audit_lines()[0])
+
+    def test_newest_timer_wins(self):
+        unit = 0.3
+        transcript = self.idle_transcript(44, unit)  # the beat is due about 1.8 s after this
+        first = self.start(self.hook(transcript), unit)
+        self.wait_for(lambda: os.path.exists(self.state_file()))
+        second = self.start(self.hook(transcript), unit)
+        self.assertEqual(self.finish(first), (0, ""))
+        self.assertEqual(self.finish(second), (2, hb.BEAT_LINE + "\n"))
+        self.assertEqual(self.state()["pid"], second.pid)
+
+    def test_disarm_removes_state_and_timer_exits_without_beat(self):
+        unit = 0.2
+        timer = self.start(self.hook(self.idle_transcript(40, unit)), unit)  # due in about 2 s
+        self.wait_for(lambda: os.path.exists(self.state_file()))
+        began = time.time()
+        disarm = self.start({"session_id": "s1"}, unit, ["--disarm"])
+        self.assertEqual(self.finish(disarm), (0, ""))
+        self.assertLess(time.time() - began, 1.5)
+        self.assertFalse(os.path.exists(self.state_file()))
+        self.assertEqual(self.finish(timer), (0, ""))
+        self.assertEqual(self.audit_lines(), [])
+
+    def test_disarm_without_state_or_with_bad_input_is_quiet(self):
+        self.assertEqual(self.run_script({"session_id": "never"}, args=["--disarm"]), (0, ""))
+        self.assertEqual(self.run_script("x", args=["--disarm"]), (0, ""))
+        self.assertEqual(self.run_script({}, args=["--disarm"]), (0, ""))
+
+    def test_disarm_leaves_a_process_that_is_not_the_timer_alone(self):
+        bystander = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        self.procs.append(bystander)
+        self.put_state(pid=bystander.pid)
+        self.assertEqual(self.run_script({"session_id": "s1"}, args=["--disarm"]), (0, ""))
+        self.assertFalse(os.path.exists(self.state_file()))
+        self.assertIsNone(bystander.poll())
+
+    def test_exits_when_parent_is_gone(self):
+        probe = os.path.join(self.tmp.name, "probe")
+        code = f"import os,time; time.sleep(0.5); open({probe!r}, 'w').write(str(os.getppid()))"
+        orphan = ["sh", "-c", '( exec "$@" ) & exit 0', "sh"]
+        subprocess.run(orphan + [sys.executable, "-c", code], check=True)
+        self.wait_for(lambda: os.path.exists(probe) and Path(probe).read_text())
+        if Path(probe).read_text() != "1":
+            self.skipTest("an orphan is not reparented to pid 1 here (a subreaper owns it)")
+        unit = 0.3
+        errors = os.path.join(self.tmp.name, "orphan.err")
+        hook = self.hook_file(self.hook(self.idle_transcript(5, unit)))  # a beat would come 13 s from now
+        env = dict(self.env(unit), HOOK=hook, ERRORS=errors)
+        subprocess.run(["sh", "-c", '( exec "$@" < "$HOOK" 2> "$ERRORS" ) & exit 0', "sh", sys.executable, "-B", str(SCRIPT)],
+                       check=True, env=env)
+        pid = self.wait_for(lambda: os.path.exists(self.state_file()) and self.state().get("pid"))
+
+        def gone():
+            try:
+                os.kill(pid, 0)  # signal 0 only looks; the timer is the process started just above
+            except ProcessLookupError:
+                return True
+            return False
+
+        self.wait_for(gone, 6)
+        self.assertNotIn("beat_fired_at", self.state())
+        self.assertEqual(Path(errors).read_text(), "")
+
+    def test_parent_chain_skips_a_shell_wrapper(self):
+        unit = 0.05
+        hook = self.hook_file(self.hook(self.idle_transcript(49.5, unit)))
+        wrapper = subprocess.Popen(["sh", "-c", f'"$0" -B "$1" < {hook}; true', sys.executable, str(SCRIPT)],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env(unit))
+        self.procs.append(wrapper)
+        wrapper.communicate(timeout=20)
+        state = self.state()
+        self.assertEqual(state["claude_pid"], os.getpid())
+        self.assertIn("sh", state["chain"][0][1])
+        self.assertEqual(state["chain"][-1][0], os.getpid())
+
+    def beat_turn_transcript(self, unit, now, fired, extra=()):
+        """A request long ago, the beat's wake line, what else came in, then the reply to the beat."""
+        entries = [prompt(now - 100 * unit), warm(now - 99.9 * unit), self.wake(fired + 0.5 * unit, content=[{"type": "text", "text": hb.BEAT_LINE}])]
+        entries += list(extra)
+        entries.append(warm(fired + 1.0 * unit, mid="m2"))
+        return self.transcript(entries)
+
+    def test_beat_turn_keeps_since_and_deadline_stops(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 45 * unit
+        transcript = self.beat_turn_transcript(unit, now, fired)
+        self.put_state(since=now - 479 * unit, beat_fired_at=fired, beats=1)
+        code, err = self.run_script(self.hook(transcript, last="ok"), unit)  # 480 units is one unit away
+        self.assertEqual((code, err), (0, ""))
+        state = self.state()
+        self.assertAlmostEqual(state["since"], now - 479 * unit, places=3)
+        self.assertEqual(state["beats"], 1)
+        self.assertNotIn("beat_fired_at", state)
+        self.assertEqual(self.audit_lines(), [])
+
+    def test_typed_message_after_beat_resets_since(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 45 * unit
+        typed = self.typed(fired + 0.8 * unit, "human")
+        transcript = self.beat_turn_transcript(unit, now, fired, [typed])
+        self.put_state(since=now - 479 * unit, beat_fired_at=fired, beats=4)
+        self.run_script(self.hook(transcript, last="ok"), unit)
+        state = self.state()
+        self.assertAlmostEqual(state["since"], hb.parse_time(typed["timestamp"]), places=3)
+        self.assertEqual(state["beats"], 1)  # reset to 0, then this timer's own beat
+
+    def test_task_notification_after_beat_resets_since(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 45 * unit
+        done = self.typed(fired + 0.8 * unit, "task-notification")
+        transcript = self.beat_turn_transcript(unit, now, fired, [done])
+        self.put_state(since=now - 479 * unit, beat_fired_at=fired, beats=3)
+        self.run_script(self.hook(transcript, last="ok"), unit)
+        state = self.state()
+        self.assertAlmostEqual(state["since"], hb.parse_time(done["timestamp"]), places=3)
+        self.assertEqual(state["beats"], 1)  # reset to 0, then this timer's own beat
+
+    def test_no_earlier_beat_means_a_fresh_since_and_zero_beats(self):
+        unit = 0.05
+        start = time.time() - 49.5 * unit
+        transcript = self.transcript([prompt(start), warm(start + 0.001)])
+        self.put_state(since=time.time() - 400 * unit, beats=7)
+        self.assertEqual(self.run_script(self.hook(transcript), unit)[0], 2)
+        state = self.state()
+        self.assertEqual(state["beats"], 1)
+        self.assertAlmostEqual(state["since"], start, places=3)
+
+    def test_beat_counter_caps_without_wake_evidence(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 49.6 * unit
+        transcript = self.transcript([prompt(now - 100 * unit), warm(now - 99.9 * unit), prompt(fired + 0.01),
+                                      warm(now - 49.5 * unit, mid="m2")])
+        self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=11)  # ceil(8 * 60 / 50) + 1
+        self.assertEqual(self.run_script(self.hook(transcript, last="ok"), unit), (0, ""))
+        self.assertEqual(self.audit_lines(), [])
+
+    def test_expired_beat_turns_session_off_once(self):
+        unit = 0.05
+        now = time.time()
+        fired = now - 50 * unit
+        transcript = self.transcript([prompt(now - 100 * unit), warm(now - 99.9 * unit), self.wake(fired + 0.5 * unit),
+                                      req(fired + 1 * unit, "m2", 1000, 90000, 90000)])
+        self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=1)
+        code, err = self.run_script(self.hook(transcript, last="ok"), unit)
+        self.assertEqual(code, 2)
+        self.assertTrue(err.startswith("maestro heartbeat: off for this session"), err)
+        self.assertIn("wrote 90k, read 1k", err)
+        self.assertEqual(self.state()["off"], "expired")
+        lines = [line for line in self.audit_lines() if "expired" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertIn(" s1 expired write=90000 read=1000", lines[0])
+        self.assertEqual(self.run_script(self.hook(transcript, last="ok"), unit), (0, ""))
+        self.assertEqual(len(self.audit_lines()), 1)
+
+    def test_bad_stdin_exits_zero(self):
+        self.assertEqual(self.run_script("x"), (0, ""))
+        self.assertEqual(os.listdir(os.path.join(self.home, "heartbeat")), [])
+
+    def test_missing_session_or_transcript_exits_zero(self):
+        self.assertEqual(self.run_script({"transcript_path": "/x"}), (0, ""))
+        self.assertEqual(self.run_script({"session_id": "s1"}), (0, ""))
+        self.assertEqual(os.listdir(os.path.join(self.home, "heartbeat")), [])
+
+    def test_state_files_older_than_two_days_are_removed(self):
+        folder = os.path.join(self.home, "heartbeat")
+        for name in ("old.json", "fresh.json", "audit.log"):
+            Path(folder, name).write_text("{}")
+        long_ago = time.time() - 49 * 3600
+        for name in ("old.json", "audit.log"):
+            os.utime(os.path.join(folder, name), (long_ago, long_ago))
+        small = self.transcript([prompt(time.time() - 60), warm(time.time() - 59, read=100)])  # too small to arm
+        self.assertEqual(self.run_script(self.hook(small)), (0, ""))
+        self.assertEqual(sorted(os.listdir(folder)), ["audit.log", "fresh.json", "s1.json"])
+
+    def test_the_numbers_are_loaded_once_per_timer(self):
+        unit = 0.02
+        loads = []
+        real = hb.load_numbers
+        hook = self.hook(self.idle_transcript(40, unit))  # about 10 units, so ~20 poll ticks, before the beat
+        env = {"CHIEF_HOME": self.home, "MAESTRO_HEARTBEAT_UNIT_SECONDS": str(unit)}
+        stderr = io.StringIO()
+        with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(hb, "load_numbers", lambda: loads.append(1) or real()), \
+                unittest.mock.patch.object(hb, "parent_gone", return_value=False), contextlib.redirect_stderr(stderr):
+            self.assertEqual(hb.arm(hook), 2)
+        self.assertEqual(len(loads), 1)
+        self.assertEqual(stderr.getvalue(), hb.BEAT_LINE + "\n")
 
 
 if __name__ == "__main__":
