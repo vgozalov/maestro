@@ -191,9 +191,10 @@ def wake_marks(entry):
     attachment = entry.get("attachment")
     attachment_type = attachment.get("type") if isinstance(attachment, dict) else None
     marks = set()
-    if kind == "human" or attachment_type == "queued_command":
+    beat = any(text.lstrip().startswith(BEAT_MARKER) for text in entry_texts(entry))
+    if kind == "human" or (attachment_type == "queued_command" and not beat):
         marks.add("typed")
-    elif any(text.lstrip().startswith(BEAT_MARKER) for text in entry_texts(entry)):
+    elif beat:
         marks.add("heartbeat")
     if kind in ("task-notification", "peer"):
         marks.add("background task")

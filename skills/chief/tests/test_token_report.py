@@ -206,6 +206,16 @@ class ColdReturnsTest(unittest.TestCase):
         self.assertEqual(causes["background task"]["count"], 1)
         self.assertEqual(causes["other"]["count"], 0)
 
+    def test_cold_beat_delivered_as_queued_command_is_a_heartbeat(self):
+        t = self.t
+        queued = json.dumps({"type": "attachment", "timestamp": stamp(t + timedelta(minutes=69)), "isSidechain": False,
+                             "attachment": {"type": "queued_command", "prompt": report.BEAT_MARKER + " Reply with exactly ."}})
+        self.write([request(t, "r1", 60_000, 0), queued, request(t + timedelta(minutes=70), "r2", 0, 60_000)])
+        cold = self.scan()
+        self.assertEqual(cold["causes_55m_8h"]["heartbeat"]["count"], 1)
+        self.assertEqual(cold["causes_55m_8h"]["typed"]["count"], 0)
+        self.assertEqual(cold["beats"]["count"], 1)
+
     def test_cold_cli_prints_the_section(self):
         t = self.t
         self.write([request(t, "r1", 60_000, 0), request(t + timedelta(minutes=70), "r2", 1_000, 90_000)])
