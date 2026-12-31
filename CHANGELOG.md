@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.3 (2026-12-31)
+
+### Cache heartbeat
+
+- The main chat's prompt cache lasts about an hour. From 2026-12-14 to 12-20 the author's chats made 79 cold returns (a request that rebuilt the whole prompt after the cache had expired), about $187 at API prices.
+- A Stop hook (`scripts/cache-heartbeat.py`, `"asyncRewake": true`) keeps the cache warm: after a turn on a context of over `heartbeat_min_context_tokens` (default 50000), in sessions on the 1-hour cache only, it wakes the idle chat after `heartbeat_idle_minutes` (default 50) with one line asking for a reply of `.`, and repeats that until `heartbeat_max_hours` (default 8). A SessionEnd hook (`--disarm`) stops it; the newest turn's timer replaces any older one.
+- The numbers live in `~/.chief/settings.json`; `"heartbeat": false` turns it off. `~/.chief/heartbeat/audit.log` gets one line for each beat, for a beat that found the cache expired, and for each time a timer gives up (`stand_down`, `deadline`, `cap`, `off`, `parent_gone`), with the parent process chain; turns that arm nothing are not logged. Headless (`claude -p`) runs are never armed. Claude Code only: Codex gets no hooks.
+- A beat turn runs the repo's own Stop hooks too, so the heartbeat leaves a `heartbeat-beat` marker in the git dir before each beat, an auto-save hook skips the turn with one extra first line (the way it skips chief runs), and `git-check.py` warns about auto-commit hooks that lack it.
+- No beat can reach a chat that waits on an open question, so a PermissionRequest hook (`--question`) runs beside every `AskUserQuestion` box. If nobody has answered `heartbeat_question_minutes` (default 45) after the request that asked, it closes the box; Claude is told that this is neither an approval nor a refusal, asks the same question as plain text and ends its turn, and the beats take over. The answer is then typed instead of clicked. Same switch, context and 1-hour-cache rules as the beats; `audit.log` gets a `question_closed` line, or `question_stand_down` when the cache was already lost and the box was left open.
+- `token-report.py --cold [--days N]` lists the main chat's cold returns by the gap before them (`first`, `<55m`, `55m-2h`, `2h-8h`, `>8h`) with their cost and the cost had the cache been warm, the wake cause of the `55m-8h` ones, and what the beats cost.
+
 ## 1.3.2 (2026-12-21)
 
 ### Dashboard: no stale agent rows after the store is rebuilt

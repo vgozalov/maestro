@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -133,11 +134,58 @@ class AutoCommitHookTest(RepoTestCase):
         self.settings('[ -e "$(git rev-parse --git-path chief-run)" ] && exit 0; git add -A && git commit -m save')
         result = self.report()
         self.assertTrue(result["auto_commit_hooks"][0]["honors_run_marker"])
-        self.assertFalse(any("Stop hook" in warning for warning in result["warnings"]))
+        self.assertFalse(any("skip orchestrator runs" in warning for warning in result["warnings"]))
 
     def test_a_hook_that_ignores_the_marker_is_a_warning(self):
         self.settings("git add -A && git commit -m save")
-        self.assertTrue(any("Stop hook" in warning for warning in self.report()["warnings"]))
+        self.assertTrue(any("skip orchestrator runs" in warning for warning in self.report()["warnings"]))
+
+    SKIP_BEAT = 'd="$(dirname "$(git rev-parse --git-path heartbeat-beat)")"; [ -n "$(find "$d" -maxdepth 1 -name \'heartbeat-beat-*\' -mmin -2 2>/dev/null)" ] && exit 0'
+
+    def beat_warnings(self):
+        return [warning for warning in self.report()["warnings"] if "heartbeat" in warning]
+
+    def test_a_hook_without_the_beat_line_is_warned_about_with_the_settings_file_and_the_line(self):
+        self.settings('[ -e "$(git rev-parse --git-path chief-run)" ] && exit 0; git add -A && git commit -m save')
+        result = self.report()
+        self.assertFalse(result["auto_commit_hooks"][0]["honors_beat_marker"])
+        [warning] = self.beat_warnings()
+        self.assertIn(".claude/settings.json", warning)
+        self.assertIn(self.SKIP_BEAT, warning)
+        self.assertFalse(any("skip orchestrator runs" in warning for warning in result["warnings"]))  # the run-marker warning is separate
+
+    def test_a_hook_with_the_beat_line_is_not_warned_about(self):
+        self.settings(self.SKIP_BEAT + '; git add -A && git commit -m save')
+        result = self.report()
+        self.assertTrue(result["auto_commit_hooks"][0]["honors_beat_marker"])
+        self.assertEqual(self.beat_warnings(), [])
+
+    def test_a_hook_that_lacks_both_lines_gets_both_warnings(self):
+        self.settings("git add -A && git commit -m save")
+        warnings = self.report()["warnings"]
+        self.assertTrue(any("skip orchestrator runs" in warning for warning in warnings))
+        self.assertEqual(len(self.beat_warnings()), 1)
+
+    def test_the_documented_line_is_the_one_the_warning_gives(self):
+        self.assertIn(self.SKIP_BEAT, git_check.__doc__)
+        self.assertEqual(git_check.SKIP_BEAT_LINE, self.SKIP_BEAT)
+
+    def skip_status(self, age_minutes):
+        """Run the documented line under sh in the repo with a marker of the given age: its exit status."""
+        marker = Path(self.git("rev-parse", "--path-format=absolute", "--git-path", "heartbeat-beat-s1").strip())
+        marker.write_text("1\n")
+        stamp = time.time() - age_minutes * 60
+        os.utime(marker, (stamp, stamp))
+        return subprocess.run(["sh", "-c", self.SKIP_BEAT + "; exit 7"], cwd=self.repo).returncode
+
+    def test_the_line_skips_while_the_marker_is_fresh(self):
+        self.assertEqual(self.skip_status(0), 0)
+        self.assertEqual(self.skip_status(1), 0)
+
+    def test_the_line_does_not_skip_an_old_marker_or_none(self):
+        self.assertEqual(self.skip_status(3), 7)  # the hook goes on past the line
+        os.remove(self.git("rev-parse", "--path-format=absolute", "--git-path", "heartbeat-beat-s1").strip())
+        self.assertEqual(subprocess.run(["sh", "-c", self.SKIP_BEAT + "; exit 7"], cwd=self.repo).returncode, 7)
 
     def test_hooks_that_do_not_commit_are_ignored(self):
         self.settings("say done")

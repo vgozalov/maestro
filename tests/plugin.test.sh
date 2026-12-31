@@ -81,6 +81,20 @@ test_hooks_reach_the_plugin_scripts() {
   assert_contains "$body" '--during-chief-run' "hook only runs during a chief run"
   script="$REPO_ROOT/skills/model-routing/scripts/usage-before-spawn.py"
   [ -f "$script" ] || fail "$script missing"
+  command -v python3 >/dev/null || return 0
+  local hooks="$REPO_ROOT/hooks/claude-code.json" stop end
+  [ "$(json_get "$hooks" 'd["hooks"]["Stop"][0]["hooks"][0].get("asyncRewake")')" = True ] || fail "the Stop hook must set asyncRewake true"
+  [ "$(json_get "$hooks" 'd["hooks"]["Stop"][0]["hooks"][0].get("timeout")')" = 90000 ] || fail "the Stop hook timeout must be 90000"
+  stop=$(json_get "$hooks" 'd["hooks"]["Stop"][0]["hooks"][0]["command"]')
+  assert_contains "$stop" '${CLAUDE_PLUGIN_ROOT}/scripts/cache-heartbeat.py' "Stop hook script path"
+  end=$(json_get "$hooks" 'd["hooks"]["SessionEnd"][0]["hooks"][0]["command"]')
+  assert_contains "$end" 'cache-heartbeat.py" --disarm' "SessionEnd hook disarms the heartbeat"
+  local question
+  [ "$(json_get "$hooks" 'd["hooks"]["PermissionRequest"][0]["matcher"]')" = AskUserQuestion ] || fail "the question hook must match AskUserQuestion only"
+  [ "$(json_get "$hooks" 'd["hooks"]["PermissionRequest"][0]["hooks"][0].get("timeout")')" = 3600 ] || fail "the question hook timeout must be 3600"
+  question=$(json_get "$hooks" 'd["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]')
+  assert_contains "$question" 'cache-heartbeat.py" --question' "PermissionRequest hook closes an unanswered question"
+  [ -f "$REPO_ROOT/scripts/cache-heartbeat.py" ] || fail "scripts/cache-heartbeat.py missing"
 }
 
 # Codex loads hooks/hooks.json by default; the hook is Claude Code only, and a Codex plugin

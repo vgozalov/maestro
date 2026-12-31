@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report the git state a orchestrator run must not get wrong, as one line of JSON. Read-only,
+r"""Report the git state a orchestrator run must not get wrong, as one line of JSON. Read-only,
 except --start-run and --end-run, which create or remove the run marker inside the git dir.
 
 Checks: branch and upstream; Stop hooks that auto-commit (project, local and user settings),
@@ -11,6 +11,12 @@ lists only what needs action.
 
 An auto-save Stop hook skips orchestrator runs when its first line is:
   [ -e "$(git rev-parse --git-path chief-run)" ] && exit 0
+It skips a cache-heartbeat beat turn (the heartbeat leaves a short-lived marker per session before each beat) with
+one more first line:
+  d="$(dirname "$(git rev-parse --git-path heartbeat-beat)")"; [ -n "$(find "$d" -maxdepth 1 -name 'heartbeat-beat-*' -mmin -2 2>/dev/null)" ] && exit 0
+In a JSON settings "command" value, prefix the existing command with this escaped form
+(replace your-existing-command):
+  "command": "d=\"$(dirname \"$(git rev-parse --git-path heartbeat-beat)\")\"; [ -n \"$(find \"$d\" -maxdepth 1 -name 'heartbeat-beat-*' -mmin -2 2>/dev/null)\" ] && exit 0 ; your-existing-command"
 """
 import argparse
 import json
@@ -21,6 +27,8 @@ import sys
 import time
 
 MARKER = "chief-run"
+BEAT_MARKER = "heartbeat-beat"
+SKIP_BEAT_LINE = 'd="$(dirname "$(git rev-parse --git-path heartbeat-beat)")"; [ -n "$(find "$d" -maxdepth 1 -name \'heartbeat-beat-*\' -mmin -2 2>/dev/null)" ] && exit 0'
 BACKUP_SUFFIXES = ("-E", ".orig", ".bak", ".rej", "~")
 AUTO_SAVE_SUBJECT = re.compile(r"auto[- ]?save|checkpoint|^wip\b", re.IGNORECASE)
 MODEL_NAMES = r"(?:claude|anthropic|chatgpt|openai|codex|gpt)"
@@ -149,7 +157,8 @@ def auto_commit_hooks(repo, home):
                     command = (hook or {}).get("command") or ""
                     body = hook_text(command, repo, home)
                     if COMMITS.search(body):
-                        found.append({"settings": label, "event": event, "command": command, "honors_run_marker": MARKER in body})
+                        found.append({"settings": label, "event": event, "command": command, "honors_run_marker": MARKER in body,
+                                      "honors_beat_marker": BEAT_MARKER in body})
     return found
 
 
@@ -173,6 +182,12 @@ def warnings_for(result):
             warnings.append(
                 f"auto-commit {hook['event']} hook in {hook['settings']} does not skip orchestrator runs: "
                 "ask the user to pause it for this run, or to add the run-marker line to it"
+            )
+    for hook in result["auto_commit_hooks"]:
+        if not hook["honors_beat_marker"]:
+            warnings.append(
+                f"auto-commit {hook['event']} hook in {hook['settings']} does not skip cache-heartbeat beats and "
+                f"can commit your uncommitted work during one: add this as its first line: {SKIP_BEAT_LINE}"
             )
     for entry in result["skip_worktree"]:
         if entry["differs_from_head"]:
