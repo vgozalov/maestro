@@ -24,7 +24,8 @@ spec.loader.exec_module(hb)
 
 T0 = 1_800_000_000.0
 U = 1.0
-NUM = {"heartbeat": True, "heartbeat_min_context_tokens": 50000, "heartbeat_idle_minutes": 50, "heartbeat_max_hours": 8}
+NUM = {"heartbeat": True, "heartbeat_min_context_tokens": 50000, "heartbeat_idle_minutes": 50, "heartbeat_max_hours": 8,
+       "heartbeat_question_minutes": 45}
 _uuid = iter(range(1, 100000))
 
 
@@ -239,6 +240,39 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(hb.decide(e, T0 + 50 * 60, NUM, 60.0, {}), "fire")
 
 
+class DecideQuestionTest(unittest.TestCase):
+    def at(self, idle, entries=None, numbers=NUM, state=None, unit=U):
+        entries = [prompt(T0), req(T0, "m1", 70000, 500, 500, tools=("q1",))] if entries is None else entries
+        return hb.decide_question(entries, T0 + idle * unit, numbers, unit, state or {})
+
+    def test_closes_after_the_question_minutes(self):
+        self.assertEqual(self.at(44), "wait")
+        self.assertEqual(self.at(45), "close")
+
+    def test_leaves_the_question_open_once_the_cache_is_nearly_cold(self):
+        """A machine that slept through the moment: closing would pay for the rebuild with nobody there."""
+        self.assertEqual(self.at(54), "close")
+        self.assertEqual(self.at(55), "stand_down")
+
+    def test_the_switch_and_an_off_session_leave_the_question_open(self):
+        self.assertEqual(self.at(45, numbers=dict(NUM, heartbeat=False)), "off")
+        self.assertEqual(self.at(45, state={"off": "expired"}), "off")
+
+    def test_a_small_or_five_minute_cache_chat_keeps_its_question(self):
+        self.assertEqual(self.at(45, entries=[req(T0, "m1", 40000, 500, 500)]), "unarmed")
+        self.assertEqual(self.at(45, entries=[req(T0, "m1", 70000, 500, 0)]), "unarmed")
+        self.assertEqual(self.at(45, entries=[]), "unarmed")
+
+    def test_only_a_request_moves_the_clock(self):
+        """A parallel tool's result or an agent's report waiting in the queue does not refresh the cache."""
+        entries = [prompt(T0), req(T0, "m1", 70000, 500, 500, tools=("q1", "t2")), result(T0 + 30, "t2")]
+        self.assertEqual(self.at(45, entries=entries), "close")
+
+    def test_a_longer_unit_scales_the_thresholds(self):
+        self.assertEqual(self.at(44, unit=60), "wait")
+        self.assertEqual(self.at(45, unit=60), "close")
+
+
 class AuditTest(unittest.TestCase):
     def test_audit(self):
         beat = [warm(), prompt(T0 + 50 * U, hb.BEAT_LINE)]
@@ -280,6 +314,8 @@ class NumbersTest(unittest.TestCase):
         self.assertEqual(self.numbers({"heartbeat_idle_minutes": 0})["heartbeat_idle_minutes"], 5)
         self.assertEqual(self.numbers({"heartbeat_idle_minutes": 70})["heartbeat_idle_minutes"], 54)
         self.assertEqual(self.numbers({"heartbeat_idle_minutes": 30})["heartbeat_idle_minutes"], 30)
+        self.assertEqual(self.numbers({"heartbeat_question_minutes": 0})["heartbeat_question_minutes"], 5)
+        self.assertEqual(self.numbers({"heartbeat_question_minutes": 90})["heartbeat_question_minutes"], 54)
         self.assertEqual(self.numbers({"heartbeat_max_hours": 0})["heartbeat_max_hours"], 0.5)
         self.assertEqual(self.numbers({"heartbeat_max_hours": 100})["heartbeat_max_hours"], 24)
         self.assertEqual(self.numbers({"heartbeat_min_context_tokens": -5})["heartbeat_min_context_tokens"], 0)
@@ -1101,6 +1137,43 @@ class TimerTest(unittest.TestCase):
             self.assertEqual(hb.arm(self.hook(self.idle_transcript(5, unit))), 0)
         self.assertEqual(len(self.log_lines("parent_gone")), 1, self.audit_lines())
         self.assertEqual(stderr.getvalue(), "")
+
+    def ask(self, transcript, unit=0.05, **fields):
+        hook = dict(self.hook(transcript), hook_event_name="PermissionRequest", tool_name="AskUserQuestion", tool_input={"questions": []})
+        return self.start(dict(hook, **fields), unit, ("--question",))
+
+    def test_an_unanswered_question_is_closed_without_an_answer(self):
+        proc = self.ask(self.idle_transcript(44, 0.05))
+        out, err = proc.communicate(timeout=20)
+        self.assertEqual((proc.returncode, err), (0, ""))
+        reply = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(reply["hookEventName"], "PermissionRequest")
+        self.assertEqual(reply["decision"], {"behavior": "deny", "message": hb.QUESTION_LINE})
+        self.assertIn("not an approval", hb.QUESTION_LINE)
+        self.assertEqual(len(self.log_lines("question_closed")), 1)
+        self.assertFalse(os.path.exists(self.state_file()))  # the timer's state is not the question's to write
+
+    def test_a_question_waits_for_its_minutes(self):
+        proc = self.ask(self.idle_transcript(0, 1), unit=1)
+        time.sleep(1.5)
+        self.assertIsNone(proc.poll())
+
+    def test_a_question_that_is_left_open_prints_nothing(self):
+        transcript = self.idle_transcript(44, 0.05)
+        cold = self.idle_transcript(56, 0.05)
+        for name, proc in (("cold", self.ask(cold)), ("another tool", self.ask(transcript, tool_name="Bash")),
+                           ("a subagent", self.ask(transcript, agent_id="a1")), ("no transcript", self.ask(None))):
+            self.assertEqual(self.finish(proc), (0, ""), name)
+
+    def test_a_headless_question_is_left_alone(self):
+        with unittest.mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ATTENDED": "0"}):
+            self.assertEqual(self.finish(self.ask(self.idle_transcript(44, 0.05))), (0, ""))
+
+    def test_an_error_in_the_question_timer_leaves_the_question_open(self):
+        with unittest.mock.patch.object(hb, "_question", side_effect=RuntimeError("boom")), \
+                contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(hb.question({}), 0)
+        self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
 
     def test_an_unarmed_session_logs_nothing(self):
         small = self.transcript([prompt(time.time() - 0.2), warm(time.time() - 0.1, read=100)])

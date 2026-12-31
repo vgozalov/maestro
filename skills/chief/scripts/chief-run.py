@@ -1524,7 +1524,8 @@ def task_attempts(run_dir, reset=None):
 
 
 SETTINGS_DEFAULTS = {"agent_check_minutes": 20, "agent_stop_minutes": 30, "heartbeat": True,
-                     "heartbeat_min_context_tokens": 50000, "heartbeat_idle_minutes": 50, "heartbeat_max_hours": 8}
+                     "heartbeat_min_context_tokens": 50000, "heartbeat_idle_minutes": 50, "heartbeat_max_hours": 8,
+                     "heartbeat_question_minutes": 45}
 
 
 def settings():

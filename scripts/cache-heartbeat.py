@@ -7,7 +7,12 @@ stop for good; audit() checks afterwards that a beat found the cache warm.
 The plugin's Stop hook (asyncRewake) runs this script at the end of every turn: it becomes the
 session's timer, and when the chat has idled long enough it exits 2 with one stderr line, which
 wakes the idle session. A SessionEnd hook runs it with --disarm. stdout is unused (an asyncRewake
-hook talks to Claude Code through its exit code and stderr only).
+hook talks to Claude Code through its exit code and stderr only), except by --question.
+
+No beat can reach a chat whose turn is still open on a question (AskUserQuestion). A PermissionRequest
+hook runs this script with --question beside the dialog, and the first to decide wins: the person's
+answer ends the hook, or shortly before the cache expires the hook closes the dialog and has Claude
+ask in plain text and end the turn, after which the Stop hook's timer takes over.
 
 Times are epoch seconds; a "unit" is one heartbeat minute (60 s live, shortened in tests with
 MAESTRO_HEARTBEAT_UNIT_SECONDS). Stdlib only; the --disarm path (a SessionEnd hook with 1.5 s in
@@ -27,6 +32,10 @@ SHELLS = {"sh", "bash", "zsh", "dash", "env"}
 BEAT_LINE = "maestro heartbeat: keeping the prompt cache warm. Reply with exactly . and nothing else; no tools."
 OFF_LINE = ("maestro heartbeat: off for this session, the cache had expired before the beat (wrote {write}k, read {read}k). "
             "Reply with exactly this line and nothing else: maestro heartbeat is off for this session because the cache had expired.")
+QUESTION_LINE = ("The user is away and has not answered yet; the question box was closed to keep the prompt cache warm. "
+                 "This is not a refusal and not an approval. Do not choose for the user and do not start anything that depends "
+                 "on the answer. End your turn now: write the same question with all its options as plain text, so the user "
+                 "can answer when they are back.")
 
 
 def unit_seconds():
@@ -252,9 +261,26 @@ def decide(entries, now, numbers, unit, state):
     return "wait"
 
 
+def decide_question(entries, now, numbers, unit, state):
+    """What the question's timer does next: off, unarmed, stand_down, close or wait. Only a request
+    refreshes the cache, so the age counts from the newest one (the request that asked). Past the
+    stand-down the cache is lost anyway: the question stays open and the rebuild waits for its answer."""
+    if not numbers.get("heartbeat") or state.get("off"):
+        return "off"
+    request = newest_request(entries)
+    if (request is None or context_tokens(request["usage"]) <= numbers["heartbeat_min_context_tokens"]
+            or not uses_1h_cache(entries)):
+        return "unarmed"
+    age = (now - request["ts"]) / unit
+    if age >= STAND_DOWN_UNITS:
+        return "stand_down"
+    return "close" if age >= numbers["heartbeat_question_minutes"] else "wait"
+
+
 def load_numbers():
     """The heartbeat numbers from maestro's settings (defaults in chief-run.py, one source), clamped
-    to what works: an idle time under 5 would beat back to back, 55 or more never beats."""
+    to what works: an idle time under 5 would beat back to back, 55 or more never beats. The same
+    bounds keep a question open for at least 5 minutes and close it before the cache is lost."""
     import importlib.util
     from pathlib import Path
     path = Path(__file__).resolve().parent.parent / "skills" / "chief" / "scripts" / "chief-run.py"
@@ -263,6 +289,7 @@ def load_numbers():
     spec.loader.exec_module(module)
     numbers = module.settings()
     numbers["heartbeat_idle_minutes"] = min(54, max(5, numbers["heartbeat_idle_minutes"]))
+    numbers["heartbeat_question_minutes"] = min(54, max(5, numbers["heartbeat_question_minutes"]))
     numbers["heartbeat_max_hours"] = min(24, max(0.5, numbers["heartbeat_max_hours"]))
     numbers["heartbeat_min_context_tokens"] = max(0, numbers["heartbeat_min_context_tokens"])
     return numbers
@@ -609,6 +636,44 @@ def _arm(hook):
             return 2
 
 
+def question(hook):
+    """The PermissionRequest hook's timer. Any failure leaves the question open: no output is no decision."""
+    try:
+        return _question(hook)
+    except Exception:
+        return 0
+
+
+def _question(hook):
+    """Wait beside an open question; close it (a deny on stdout) when the cache is about to expire.
+    Claude Code stops this process when the person answers first. The Stop timer's state is only read."""
+    session_id, transcript = hook.get("session_id"), hook.get("transcript_path")
+    if hook.get("tool_name") != "AskUserQuestion" or hook.get("agent_id"):
+        return 0
+    if not (isinstance(session_id, str) and session_id and isinstance(transcript, str) and transcript):
+        return 0
+    chosen, chain = claude_pid()
+    if is_headless(os.environ, chain):
+        return 0
+    unit = unit_seconds()
+    time.sleep(unit / 30)  # the request that asked may still be on its way into the transcript
+    numbers = load_numbers()
+    where = f"claude_pid={chosen} chain={json.dumps(chain)}"
+    while not parent_gone(chosen):
+        verdict = decide_question(read_entries(transcript), time.time(), numbers, unit, read_state(state_path(session_id)))
+        if verdict == "wait":
+            time.sleep(unit / 2)
+            continue
+        if verdict == "close":
+            _log(session_id, f"question_closed {where}")
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
+                                                     "decision": {"behavior": "deny", "message": QUESTION_LINE}}}))
+        elif verdict == "stand_down":
+            _log(session_id, f"question_stand_down {where}")
+        return 0
+    return 0
+
+
 def disarm(hook):
     """The SessionEnd hook: replace the session's state with a tombstone (the time it ended), which
     stops a timer about to beat and one that has not written its state yet, then stop the recorded
@@ -641,6 +706,8 @@ def main(argv=None):
     if "--disarm" in argv:
         return disarm(hook)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # a disarm asks the timer to leave
+    if "--question" in argv:
+        return question(hook)
     return arm(hook)
 
 

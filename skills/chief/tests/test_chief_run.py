@@ -596,7 +596,7 @@ class StalledTest(unittest.TestCase):
             Path(home, "settings.json").write_text(json.dumps({"agent_check_minutes": 5, "agent_stop_minutes": "x"}))
             self.assertEqual(chief.settings(), {"agent_check_minutes": 5, "agent_stop_minutes": 30, "heartbeat": True,
                                                 "heartbeat_min_context_tokens": 50000, "heartbeat_idle_minutes": 50,
-                                                "heartbeat_max_hours": 8})
+                                                "heartbeat_max_hours": 8, "heartbeat_question_minutes": 45})
 
 
 class MoneyTest(unittest.TestCase):
