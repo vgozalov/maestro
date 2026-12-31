@@ -24,6 +24,7 @@ spec.loader.exec_module(hb)
 
 T0 = 1_800_000_000.0
 U = 1.0
+FAST = 0.5  # seconds per unit in script runs; 5 units (beat due to stand-down) must outlast a slow machine's script start
 NUM = {"heartbeat": True, "heartbeat_min_context_tokens": 50000, "heartbeat_idle_minutes": 50, "heartbeat_max_hours": 8,
        "heartbeat_question_minutes": 45}
 _uuid = iter(range(1, 100000))
@@ -485,7 +486,7 @@ class MarkerDocumentationTest(unittest.TestCase):
 
 
 class TimerTest(unittest.TestCase):
-    """Runs the script as Claude Code's hooks do. A unit is 0.05 s unless a test needs more room."""
+    """Runs the script as Claude Code's hooks do. A unit is FAST seconds unless a test needs more room."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -528,7 +529,7 @@ class TimerTest(unittest.TestCase):
         return {"session_id": session, "transcript_path": transcript, "last_assistant_message": last,
                 "cwd": cwd or self.tmp.name}
 
-    def start(self, hook, unit=0.05, args=()):
+    def start(self, hook, unit=FAST, args=()):
         with open(self.hook_file(hook)) as stdin:
             proc = subprocess.Popen([sys.executable, "-B", str(SCRIPT), *args], stdin=stdin, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE, text=True, env=self.env(unit))
@@ -540,7 +541,7 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(out, "")  # stdout is never used
         return proc.returncode, err
 
-    def run_script(self, hook, unit=0.05, args=()):
+    def run_script(self, hook, unit=FAST, args=()):
         return self.finish(self.start(hook, unit, args))
 
     def state_file(self, session="s1"):
@@ -577,8 +578,8 @@ class TimerTest(unittest.TestCase):
 
     def test_a_headless_session_is_never_armed_by_the_attended_flag(self):
         """Live: claude -p gives its hooks CLAUDE_CODE_SESSION_ATTENDED=0, a chat gives 1."""
-        transcript = self.idle_transcript(49.5, 0.05)  # would beat at once if armed
-        env = dict(self.env(0.05), CLAUDE_CODE_SESSION_ATTENDED="0")
+        transcript = self.idle_transcript(49.5, FAST)  # would beat at once if armed
+        env = dict(self.env(FAST), CLAUDE_CODE_SESSION_ATTENDED="0")
         with open(self.hook_file(self.hook(transcript))) as stdin:
             done = subprocess.run([sys.executable, "-B", str(SCRIPT)], stdin=stdin, capture_output=True, text=True, env=env, timeout=20)
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
@@ -587,9 +588,9 @@ class TimerTest(unittest.TestCase):
 
     def test_a_headless_session_is_never_armed_by_the_command_line(self):
         """Without the flag the claude process's own command line says -p or --print."""
-        transcript = self.idle_transcript(49.5, 0.05)
+        transcript = self.idle_transcript(49.5, FAST)
         for command in ("claude -p Reply only: ok --resume abc", "/x/native-binary/claude --print hi", "node /x/claude-code/cli.js -p hi"):
-            env = {"CHIEF_HOME": self.home, "MAESTRO_HEARTBEAT_UNIT_SECONDS": "0.05"}
+            env = {"CHIEF_HOME": self.home, "MAESTRO_HEARTBEAT_UNIT_SECONDS": str(FAST)}
             with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(hb, "claude_pid", return_value=(7, [[7, command]])), \
                     contextlib.redirect_stderr(io.StringIO()) as err:
                 os.environ.pop("CLAUDE_CODE_SESSION_ATTENDED", None)
@@ -611,7 +612,7 @@ class TimerTest(unittest.TestCase):
         self.assertFalse(hb.is_headless({}, []))
 
     def test_beats_after_idle_with_exact_line(self):
-        unit = 0.05
+        unit = FAST
         transcript = self.idle_transcript(49.5, unit)
         code, err = self.run_script(self.hook(transcript))
         self.assertEqual((code, err), (2, hb.BEAT_LINE + "\n"))
@@ -621,7 +622,7 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(state["transcript"], transcript)
 
     def test_each_beat_writes_a_log_line(self):
-        self.run_script(self.hook(self.idle_transcript(49.5, 0.05)))
+        self.run_script(self.hook(self.idle_transcript(49.5, FAST)))
         lines = self.audit_lines()
         self.assertEqual(len(lines), 1)
         self.assertIn(" s1 beat prev_write=- prev_read=-", lines[0])
@@ -640,20 +641,20 @@ class TimerTest(unittest.TestCase):
         repo = self.repo()
         sub = os.path.join(repo, "sub")
         os.makedirs(sub)  # the session's cwd may be below the work tree's root
-        code, err = self.run_script(self.hook(self.idle_transcript(49.5, 0.05), cwd=sub))
+        code, err = self.run_script(self.hook(self.idle_transcript(49.5, FAST), cwd=sub))
         self.assertEqual((code, err), (2, hb.BEAT_LINE + "\n"))
         marker = self.beat_marker(repo)
         self.assertEqual(json.loads(Path(marker).read_text()),
                          {"session_id": "s1", "beat_fired_at": self.state()["beat_fired_at"]})
 
     def test_a_beat_outside_a_git_repo_leaves_no_marker(self):
-        code, err = self.run_script(self.hook(self.idle_transcript(49.5, 0.05)))
+        code, err = self.run_script(self.hook(self.idle_transcript(49.5, FAST)))
         self.assertEqual((code, err), (2, hb.BEAT_LINE + "\n"))
         found = [name for _, _, names in os.walk(self.tmp.name) for name in names if "heartbeat-beat" in name]
         self.assertEqual(found, [])
 
     def test_a_beat_removes_only_foreign_markers_older_than_one_hour(self):
-        unit = 0.05
+        unit = FAST
         repo = self.repo()
         old = Path(self.beat_marker(repo, "old"))
         recent = Path(self.beat_marker(repo, "recent"))
@@ -670,7 +671,7 @@ class TimerTest(unittest.TestCase):
         self.assertTrue(Path(self.beat_marker(repo)).is_file())
 
     def test_a_marker_sweep_error_still_sends_the_beat(self):
-        unit = 0.05
+        unit = FAST
         repo = self.repo()
         blocker = Path(self.beat_marker(repo, "blocked"))
         blocker.mkdir()  # unlinking a directory fails, even when running as root
@@ -687,23 +688,23 @@ class TimerTest(unittest.TestCase):
 
     def test_the_marker_is_left_without_a_cwd_in_the_hook_input_too(self):
         repo = self.repo()
-        hook = self.hook(self.idle_transcript(49.5, 0.05))
+        hook = self.hook(self.idle_transcript(49.5, FAST))
         del hook["cwd"]
         with open(self.hook_file(hook)) as stdin:
             done = subprocess.run([sys.executable, "-B", str(SCRIPT)], stdin=stdin, capture_output=True, text=True,
-                                  env=self.env(0.05), cwd=repo, timeout=20)
+                                  env=self.env(FAST), cwd=repo, timeout=20)
         self.assertEqual((done.returncode, done.stderr), (2, hb.BEAT_LINE + "\n"))
         self.assertTrue(os.path.isfile(self.beat_marker(repo)))
 
     def test_a_marker_that_cannot_be_written_still_sends_the_beat(self):
         repo = self.repo()
         os.makedirs(self.beat_marker(repo))  # a folder where the marker file belongs
-        code, err = self.run_script(self.hook(self.idle_transcript(49.5, 0.05), cwd=repo))
+        code, err = self.run_script(self.hook(self.idle_transcript(49.5, FAST), cwd=repo))
         self.assertEqual((code, err), (2, hb.BEAT_LINE + "\n"))
         self.assertEqual(self.state()["beats"], 1)
 
     def test_the_expired_cache_wake_leaves_the_marker_too(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 50 * unit
         repo = self.repo()
@@ -714,7 +715,7 @@ class TimerTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(self.beat_marker(repo)))
 
     def test_the_marker_goes_when_a_later_turn_is_not_the_beats(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 45 * unit
         repo = self.repo()
@@ -728,16 +729,16 @@ class TimerTest(unittest.TestCase):
     def test_a_real_turn_keeps_another_sessions_marker(self):
         repo = self.repo()
         self.put_state(beat_fired_at=time.time() - 5, off="expired")
-        self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, 0.05),
+        self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, FAST),
                                                  session="s2", cwd=repo))[0], 2)
         marker = Path(self.beat_marker(repo, "s2"))
         other_marker = marker.read_text()
-        self.assertEqual(self.run_script(self.hook(self.idle_transcript(1, 0.05), cwd=repo)), (0, ""))
+        self.assertEqual(self.run_script(self.hook(self.idle_transcript(1, FAST), cwd=repo)), (0, ""))
         self.assertTrue(marker.exists())
         self.assertEqual(marker.read_text(), other_marker)
 
     def test_the_marker_stays_through_the_beat_turns_own_arm(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 45 * unit
         repo = self.repo()
@@ -748,7 +749,7 @@ class TimerTest(unittest.TestCase):
         self.assertTrue(os.path.exists(marker))
 
     def test_a_real_turn_removes_marker_after_the_beat_turn_replaced_state(self):
-        unit = 0.05
+        unit = FAST
         repo = self.repo()
         self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, unit), cwd=repo))[0], 2)
         fired = self.state()["beat_fired_at"]
@@ -770,7 +771,7 @@ class TimerTest(unittest.TestCase):
         self.finish(real_arm)
 
     def test_two_beats_then_b_real_turn_keeps_a_protected(self):
-        unit = 0.05
+        unit = FAST
         repo = self.repo()
         for session in ("s1", "s2"):
             self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, unit),
@@ -799,12 +800,12 @@ class TimerTest(unittest.TestCase):
 
     def test_marker_reuses_state_path_session_sanitization(self):
         repo = self.repo()
-        self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, 0.05),
+        self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, FAST),
                                                  session="a/b:c", cwd=repo))[0], 2)
         self.assertTrue(Path(self.beat_marker(repo, "a_b_c")).is_file())
 
     def test_a_beat_after_an_audited_beat_logs_the_previous_usage(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 100 * unit
         entries = [prompt(now - 150 * unit), warm(now - 149.9 * unit), self.wake(fired + 0.5 * unit),
@@ -867,7 +868,7 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(list(self.state()), ["ended"])
 
     def test_a_disarm_before_the_expired_audit_wake_stops_it(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 50 * unit
         transcript = self.transcript([prompt(now - 100 * unit), warm(now - 99.9 * unit), self.wake(fired + 0.5 * unit),
@@ -884,7 +885,7 @@ class TimerTest(unittest.TestCase):
 
     def test_a_stop_after_a_disarm_arms_again(self):
         self.assertEqual(self.run_script({"session_id": "s1"}, args=["--disarm"]), (0, ""))
-        self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, 0.05))), (2, hb.BEAT_LINE + "\n"))
+        self.assertEqual(self.run_script(self.hook(self.idle_transcript(49.5, FAST))), (2, hb.BEAT_LINE + "\n"))
 
     def test_disarm_waits_for_the_lock(self):
         fd = self.lock()
@@ -898,7 +899,7 @@ class TimerTest(unittest.TestCase):
 
     def test_a_timer_checks_for_a_disarm_under_the_lock_before_its_first_write(self):
         fd = self.lock()
-        timer = self.start(self.hook(self.idle_transcript(49.5, 0.05)))
+        timer = self.start(self.hook(self.idle_transcript(49.5, FAST)))
         time.sleep(0.6)
         self.assertIsNone(timer.poll())  # held back at its first write
         self.assertFalse(os.path.exists(self.state_file()))
@@ -925,7 +926,7 @@ class TimerTest(unittest.TestCase):
                 "except SystemExit:\n    pass\n"
                 "print(sorted({'datetime', 'pathlib', 'importlib.util', 'tempfile'} & set(sys.modules)))\n")
         done = subprocess.run([sys.executable, "-B", "-I", "-S", "-c", code], capture_output=True, text=True,
-                              env=self.env(0.05), timeout=20)
+                              env=self.env(FAST), timeout=20)
         self.assertEqual(done.stdout.strip(), "[]", done.stderr)
 
     def test_exits_when_parent_is_gone(self):
@@ -956,7 +957,7 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(Path(errors).read_text(), "")
 
     def test_parent_chain_skips_a_shell_wrapper(self):
-        unit = 0.05
+        unit = FAST
         hook = self.hook_file(self.hook(self.idle_transcript(49.5, unit)))
         wrapper = subprocess.Popen(["sh", "-c", f'"$0" -B "$1" < {hook}; true', sys.executable, str(SCRIPT)],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env(unit))
@@ -975,7 +976,7 @@ class TimerTest(unittest.TestCase):
         return self.transcript(entries)
 
     def test_beat_turn_keeps_since_and_deadline_stops(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 45 * unit
         transcript = self.beat_turn_transcript(unit, now, fired)
@@ -990,7 +991,7 @@ class TimerTest(unittest.TestCase):
         self.assertIn(" s1 deadline ", self.audit_lines()[0])
 
     def test_typed_message_after_beat_resets_since(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 45 * unit
         typed = self.typed(fired + 0.8 * unit, "human")
@@ -1002,7 +1003,7 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(state["beats"], 1)  # reset to 0, then this timer's own beat
 
     def test_task_notification_after_beat_resets_since(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 45 * unit
         done = self.typed(fired + 0.8 * unit, "task-notification")
@@ -1018,7 +1019,7 @@ class TimerTest(unittest.TestCase):
         return self.transcript(entries)
 
     def test_beats_count_up_through_the_real_wake_entries(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 45 * unit
         self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=3)
@@ -1028,7 +1029,7 @@ class TimerTest(unittest.TestCase):
         self.assertAlmostEqual(state["since"], now - 100 * unit, places=3)
 
     def test_the_cap_stops_a_chain_of_real_wakes(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 45 * unit
         self.put_state(since=now - 100 * unit, beat_fired_at=fired, beats=11)  # ceil(8 * 60 / 50) + 1
@@ -1036,7 +1037,7 @@ class TimerTest(unittest.TestCase):
         self.assertIn(" s1 cap ", self.audit_lines()[0])
 
     def test_the_deadline_stops_a_chain_of_real_wakes(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 45 * unit
         self.put_state(since=now - 479 * unit, beat_fired_at=fired, beats=2)
@@ -1045,7 +1046,7 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(self.state()["beats"], 2)
 
     def test_the_headless_wake_chain_counts_too(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 45 * unit
         transcript = self.transcript([prompt(now - 100 * unit), warm(now - 99.9 * unit), headless_wake(fired + 0.5 * unit),
@@ -1055,7 +1056,7 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(self.state()["beats"], 4)
 
     def test_no_earlier_beat_means_a_fresh_since_and_zero_beats(self):
-        unit = 0.05
+        unit = FAST
         start = time.time() - 49.5 * unit
         transcript = self.transcript([prompt(start), warm(start + 0.001)])
         self.put_state(since=time.time() - 400 * unit, beats=7)
@@ -1065,7 +1066,7 @@ class TimerTest(unittest.TestCase):
         self.assertAlmostEqual(state["since"], start, places=3)
 
     def test_beat_counter_caps_without_wake_evidence(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 49.6 * unit
         transcript = self.transcript([prompt(now - 100 * unit), warm(now - 99.9 * unit), prompt(fired + 0.01),
@@ -1076,7 +1077,7 @@ class TimerTest(unittest.TestCase):
         self.assertIn(" s1 cap ", self.audit_lines()[0])
 
     def test_expired_beat_turns_session_off_once(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 50 * unit
         transcript = self.transcript([prompt(now - 100 * unit), warm(now - 99.9 * unit), self.wake(fired + 0.5 * unit),
@@ -1097,7 +1098,7 @@ class TimerTest(unittest.TestCase):
         return [line for line in self.audit_lines() if f" s1 {word}" in line]
 
     def test_the_stand_down_is_logged_with_the_parent_chain(self):
-        unit = 0.05
+        unit = FAST
         transcript = self.idle_transcript(56, unit)
         self.assertEqual(self.run_script(self.hook(transcript), unit), (0, ""))
         lines = self.log_lines("stand_down")
@@ -1106,7 +1107,7 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(len(self.audit_lines()), 1)
 
     def test_the_deadline_is_logged(self):
-        unit = 0.05
+        unit = FAST
         start = time.time() - 49 * unit
         transcript = self.transcript([prompt(start), warm(start + 0.001)])
         self.put_state(since=time.time() - 479.5 * unit, beat_fired_at=start - 1, beats=1)
@@ -1114,7 +1115,7 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(len(self.log_lines("deadline")), 1, self.audit_lines())
 
     def test_the_beat_cap_is_logged(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 49.6 * unit
         transcript = self.transcript([prompt(now - 100 * unit), warm(now - 99.9 * unit), prompt(fired + 0.01),
@@ -1125,11 +1126,11 @@ class TimerTest(unittest.TestCase):
 
     def test_a_session_that_is_off_logs_it(self):
         self.put_state(off="expired")
-        self.assertEqual(self.run_script(self.hook(self.idle_transcript(10, 0.05))), (0, ""))
+        self.assertEqual(self.run_script(self.hook(self.idle_transcript(10, FAST))), (0, ""))
         self.assertEqual(len(self.log_lines("off")), 1, self.audit_lines())
 
     def test_a_vanished_parent_is_logged(self):
-        unit = 0.05
+        unit = FAST
         stderr = io.StringIO()
         env = {"CHIEF_HOME": self.home, "MAESTRO_HEARTBEAT_UNIT_SECONDS": str(unit)}
         with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(hb, "parent_gone", return_value=True), \
@@ -1138,12 +1139,12 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(len(self.log_lines("parent_gone")), 1, self.audit_lines())
         self.assertEqual(stderr.getvalue(), "")
 
-    def ask(self, transcript, unit=0.05, **fields):
+    def ask(self, transcript, unit=FAST, **fields):
         hook = dict(self.hook(transcript), hook_event_name="PermissionRequest", tool_name="AskUserQuestion", tool_input={"questions": []})
         return self.start(dict(hook, **fields), unit, ("--question",))
 
     def test_an_unanswered_question_is_closed_without_an_answer(self):
-        proc = self.ask(self.idle_transcript(44, 0.05))
+        proc = self.ask(self.idle_transcript(44, FAST))
         out, err = proc.communicate(timeout=20)
         self.assertEqual((proc.returncode, err), (0, ""))
         reply = json.loads(out)["hookSpecificOutput"]
@@ -1159,15 +1160,15 @@ class TimerTest(unittest.TestCase):
         self.assertIsNone(proc.poll())
 
     def test_a_question_that_is_left_open_prints_nothing(self):
-        transcript = self.idle_transcript(44, 0.05)
-        cold = self.idle_transcript(56, 0.05)
+        transcript = self.idle_transcript(44, FAST)
+        cold = self.idle_transcript(56, FAST)
         for name, proc in (("cold", self.ask(cold)), ("another tool", self.ask(transcript, tool_name="Bash")),
                            ("a subagent", self.ask(transcript, agent_id="a1")), ("no transcript", self.ask(None))):
             self.assertEqual(self.finish(proc), (0, ""), name)
 
     def test_a_headless_question_is_left_alone(self):
         with unittest.mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ATTENDED": "0"}):
-            self.assertEqual(self.finish(self.ask(self.idle_transcript(44, 0.05))), (0, ""))
+            self.assertEqual(self.finish(self.ask(self.idle_transcript(44, FAST))), (0, ""))
 
     def test_an_error_in_the_question_timer_leaves_the_question_open(self):
         with unittest.mock.patch.object(hb, "_question", side_effect=RuntimeError("boom")), \
@@ -1183,29 +1184,29 @@ class TimerTest(unittest.TestCase):
     def test_an_error_in_the_timer_is_silent_and_exits_zero(self):
         blocker = os.path.join(self.tmp.name, "blocker")
         Path(blocker).write_text("a file where the chief home should be")
-        env = dict(self.env(0.05), CHIEF_HOME=os.path.join(blocker, "home"))
-        with open(self.hook_file(self.hook(self.idle_transcript(49.5, 0.05)))) as stdin:
+        env = dict(self.env(FAST), CHIEF_HOME=os.path.join(blocker, "home"))
+        with open(self.hook_file(self.hook(self.idle_transcript(49.5, FAST)))) as stdin:
             done = subprocess.run([sys.executable, "-B", str(SCRIPT)], stdin=stdin, capture_output=True, text=True,
                                   env=env, timeout=20)
         self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
 
     def test_an_error_while_loading_the_numbers_is_silent(self):
         stderr = io.StringIO()
-        env = {"CHIEF_HOME": self.home, "MAESTRO_HEARTBEAT_UNIT_SECONDS": "0.05"}
+        env = {"CHIEF_HOME": self.home, "MAESTRO_HEARTBEAT_UNIT_SECONDS": str(FAST)}
         with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(hb, "load_numbers", side_effect=ImportError("x")), \
                 contextlib.redirect_stderr(stderr):
-            self.assertEqual(hb.arm(self.hook(self.idle_transcript(49.5, 0.05))), 0)
+            self.assertEqual(hb.arm(self.hook(self.idle_transcript(49.5, FAST))), 0)
         self.assertEqual(stderr.getvalue(), "")
 
     def test_a_log_that_cannot_be_written_still_sends_the_beat(self):
         os.makedirs(os.path.join(self.home, "heartbeat", "audit.log"))  # a folder where the log file belongs
-        code, err = self.run_script(self.hook(self.idle_transcript(49.5, 0.05)))
+        code, err = self.run_script(self.hook(self.idle_transcript(49.5, FAST)))
         self.assertEqual((code, err), (2, hb.BEAT_LINE + "\n"))
         self.assertEqual(self.state()["beats"], 1)
         self.assertIn("beat_fired_at", self.state())
 
     def test_a_person_before_the_wake_line_stops_the_audit_judging_their_message(self):
-        unit = 0.05
+        unit = FAST
         now = time.time()
         fired = now - 50 * unit
         entries = [prompt(now - 100 * unit), warm(now - 99.9 * unit), self.typed(fired + 0.4 * unit, "human"),
